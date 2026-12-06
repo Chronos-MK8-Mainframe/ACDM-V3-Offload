@@ -16,19 +16,21 @@ try:
     from acdm_packer import (
         OffloadModelBundle,
         decompose_safetensors_for_offload,
+        decompose_gguf_for_offload,
         unpack_acdm_int8_reference,
     )
     from acdm_offload import AsyncBlockPrefetcher
-    from acdm_layers import ACDMLinear, attach_offload_hooks
+    from acdm_layers import ACDMLinear, attach_offload_hooks, attach_resident_gguf_layers
 except ImportError:
     sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
     from acdm_packer import (
         OffloadModelBundle,
         decompose_safetensors_for_offload,
+        decompose_gguf_for_offload,
         unpack_acdm_int8_reference,
     )
     from acdm_offload import AsyncBlockPrefetcher
-    from acdm_layers import ACDMLinear, attach_offload_hooks
+    from acdm_layers import ACDMLinear, attach_offload_hooks, attach_resident_gguf_layers
 
 try:
     import folder_paths
@@ -110,6 +112,18 @@ class LazyACDMStateDict(dict):
         return val
 
 
+def _materialize_non_persistent_meta_buffers(root_module: torch.nn.Module, device: torch.device) -> None:
+    """Re-initialize non-persistent positional buffers that ComfyUI leaves on meta."""
+    for mod in root_module.modules():
+        for buf_name, buf in list(mod.named_buffers(recurse=False)):
+            if buf.device.type != "meta":
+                continue
+            if buf_name in ("dim_spatial_range", "dim_temporal_range"):
+                dim = buf.numel() * 2
+                val = torch.arange(0, dim, 2, device=device, dtype=buf.dtype)[: buf.numel()] / float(dim)
+                mod.register_buffer(buf_name, val, persistent=False)
+
+
 class DualStreamDiTLoader:
     """
     ComfyUI Custom Node: DualStreamDiTLoader (V3 Offloaded Inference)
@@ -120,7 +134,7 @@ class DualStreamDiTLoader:
     def INPUT_TYPES(cls):
         files = []
         if COMFY_AVAILABLE:
-            for cat in ("diffusion_models", "checkpoints"):
+            for cat in ("diffusion_models", "unet", "checkpoints"):
                 try:
                     files.extend(folder_paths.get_filename_list(cat))
                 except Exception:
@@ -129,12 +143,12 @@ class DualStreamDiTLoader:
                     for folder in folder_paths.get_folder_paths(cat):
                         if os.path.exists(folder):
                             for fname in os.listdir(folder):
-                                if fname.endswith(".safetensors"):
+                                if fname.endswith(".safetensors") or fname.endswith(".gguf"):
                                     files.append(fname)
                 except Exception:
                     pass
         if not files:
-            files = ["anima_turboV11.safetensors"]
+            files = ["anima_turboV11.safetensors", "krea2_turbo-Q5_K_M.gguf"]
 
         return {
             "required": {
@@ -154,7 +168,7 @@ class DualStreamDiTLoader:
 
     def _resolve_model_path(self, model_name: str) -> str:
         if COMFY_AVAILABLE:
-            for cat in ("diffusion_models", "checkpoints"):
+            for cat in ("diffusion_models", "unet", "checkpoints"):
                 p = folder_paths.get_full_path(cat, model_name)
                 if p is not None and os.path.exists(p):
                     return p
@@ -180,16 +194,27 @@ class DualStreamDiTLoader:
         model_path = self._resolve_model_path(model_name)
         target_dtype = torch.bfloat16 if precision == "bf16" else torch.float16
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        is_gguf = model_path.lower().endswith(".gguf")
 
-        print(f"[DualStreamCompression V3] Decomposing {model_path} (mode={mode}, precision={precision})...")
-        bundle = decompose_safetensors_for_offload(
-            model_path=model_path,
-            device=device,
-            dtype=target_dtype,
-            mode=mode,
-            pin_memory=(device.type == "cuda"),
-            keep_phase1_resident=keep_phase1_resident,
-        )
+        if is_gguf:
+            print(f"[DualStreamCompression V3] Loading GGUF {model_path} into native async offload (precision={precision})...")
+            bundle = decompose_gguf_for_offload(
+                model_path=model_path,
+                device=device,
+                dtype=target_dtype,
+                keep_phase1_resident=False if os.path.getsize(model_path) > 5 * 1024**3 else keep_phase1_resident,
+            )
+        else:
+            print(f"[DualStreamCompression V3] Decomposing {model_path} (mode={mode}, precision={precision})...")
+            bundle = decompose_safetensors_for_offload(
+                model_path=model_path,
+                device=device,
+                dtype=target_dtype,
+                mode=mode,
+                pin_memory=(device.type == "cuda"),
+                keep_phase1_resident=keep_phase1_resident,
+            )
+
         prefetcher = AsyncBlockPrefetcher(bundle, device=device, num_slots=prefetch_slots)
         mem = prefetcher.report_memory_mb()
         print(
@@ -202,20 +227,59 @@ class DualStreamDiTLoader:
         if COMFY_AVAILABLE:
             import gc
             import types
+            import comfy.model_detection
             import comfy.model_management
-            lazy_sd = LazyACDMStateDict(bundle)
-            model_patcher = comfy.sd.load_diffusion_model_state_dict(
-                lazy_sd,
-                model_options={"dtype": target_dtype},
-                disable_dynamic=True,
-            )
-            if model_patcher is None:
+            import comfy.model_patcher
+            import comfy.utils
+
+            # Unified zero-RAM meta skeleton instantiation for both .safetensors and .gguf
+            meta_sd = {}
+            for k, t in bundle.resident_tensors.items():
+                meta_sd[k] = torch.empty(t.shape, device="meta", dtype=target_dtype)
+            for pfx, (_, _, K, N, bias_g) in bundle.resident_quant_layers.items():
+                meta_sd[f"{pfx}.weight"] = torch.empty((N, K), device="meta", dtype=target_dtype)
+                if bias_g is not None:
+                    meta_sd[f"{pfx}.bias"] = torch.empty(bias_g.shape, device="meta", dtype=target_dtype)
+            for specs in bundle.block_layers.values():
+                for spec in specs.values():
+                    meta_sd[f"{spec.layer_name}.weight"] = torch.empty(
+                        (spec.out_features, spec.in_features), device="meta", dtype=target_dtype
+                    )
+                    if spec.bias_cpu is not None:
+                        meta_sd[f"{spec.layer_name}.bias"] = torch.empty(
+                            (spec.out_features,), device="meta", dtype=target_dtype
+                        )
+
+            diff_prefix = comfy.model_detection.unet_prefix_from_state_dict(meta_sd)
+            if diff_prefix:
+                temp_sd = comfy.utils.state_dict_prefix_replace(meta_sd, {diff_prefix: ""}, filter_keys=True)
+                if len(temp_sd) > 0:
+                    meta_sd = temp_sd
+                else:
+                    diff_prefix = ""
+            model_config = comfy.model_detection.model_config_from_unet(meta_sd, "")
+            if model_config is None:
                 raise RuntimeError(f"ComfyUI could not detect architecture for {model_path}")
-            hooks = attach_offload_hooks(model_patcher.model, prefetcher)
+            model_config.set_inference_dtype(target_dtype, None, device=device)
+            model = model_config.get_model(meta_sd, "", device="meta")
+
+            # Assign resident tensors onto device without intermediate CPU duplication
+            res_sd = {}
+            for k, t in bundle.resident_tensors.items():
+                rk = k[len(diff_prefix):] if (diff_prefix and k.startswith(diff_prefix)) else k
+                res_sd[rk] = t
+            model.diffusion_model.load_state_dict(res_sd, strict=False, assign=True)
+            _materialize_non_persistent_meta_buffers(model.diffusion_model, device)
+            if bundle.resident_quant_layers:
+                attach_resident_gguf_layers(model.diffusion_model, bundle)
+            hooks = attach_offload_hooks(model.diffusion_model, prefetcher)
+            model_patcher = comfy.model_patcher.ModelPatcher(
+                model, load_device=device, offload_device=torch.device("cpu")
+            )
+
             if not hooks:
                 raise RuntimeError("Failed to attach ACDM offload hooks to any transformer blocks.")
-            model_patcher.model.to(device)
-            del bundle, lazy_sd
+            del bundle
             gc.collect()
             if device.type == "cuda":
                 torch.cuda.empty_cache()

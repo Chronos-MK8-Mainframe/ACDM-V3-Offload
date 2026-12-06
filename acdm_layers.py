@@ -92,11 +92,46 @@ class ACDMLinear(nn.Module):
 ACDMInt8Linear = ACDMLinear
 
 
+class ACDMGGUFLinear(nn.Module):
+    """
+    VRAM-resident quantized GGUF linear layer (keeps raw packed GGML bytes on GPU
+    and dequantizes on-the-fly via NVRTC CUDA kernel + cuBLAS).
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        qdata: torch.Tensor,
+        qtype_name: str,
+        bias: Optional[torch.Tensor] = None,
+        compute_dtype: torch.dtype = torch.bfloat16,
+    ):
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.qtype_name = qtype_name
+        self.compute_dtype = compute_dtype
+        self.register_buffer("qdata", qdata.contiguous())
+        if bias is not None:
+            self.register_buffer("bias", bias.contiguous())
+        else:
+            self.register_buffer("bias", None)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dtype != self.compute_dtype:
+            x = x.to(self.compute_dtype)
+        bias = self.bias.to(x.dtype) if (self.bias is not None and self.bias.dtype != x.dtype) else self.bias
+        return torch.ops.acdm.gguf_quant_linear(
+            x, self.qdata, self.qtype_name, self.out_features, self.in_features, bias
+        )
+
+
 class ACDMOffloadedLinear(nn.Module):
     """
     Zero-owned-residual proxy linear module for offloaded DiT blocks.
-    Holds only a reference to the VRAM-resident shared phase anchor x_star (or None in lossless mode),
-    while per-step delta_int8/delta_scales (or weight_kn) views are bound dynamically by block hooks.
+    Holds only a reference to the VRAM-resident shared phase anchor x_star (or None in lossless/gguf mode),
+    while per-step delta_int8/delta_scales, weight_kn, or GGUF qdata views are bound dynamically by block hooks.
     """
 
     def __init__(
@@ -105,11 +140,15 @@ class ACDMOffloadedLinear(nn.Module):
         out_features: int,
         x_star: Optional[torch.Tensor] = None,
         mode: str = "acdm_int8_offload",
+        qtype_name: Optional[str] = None,
+        compute_dtype: torch.dtype = torch.bfloat16,
     ):
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
         self.mode = mode
+        self.qtype_name = qtype_name
+        self.compute_dtype = compute_dtype
         if x_star is not None:
             self.register_buffer("x_star", x_star, persistent=False)
         else:
@@ -125,7 +164,15 @@ class ACDMOffloadedLinear(nn.Module):
             raise RuntimeError("ACDMOffloadedLinear invoked without active staged payload (missing pre-hook?).")
         p = self._active_payload
         bias = p.get("bias")
-        if self.mode == "lossless_bf16_offload":
+        if "qdata" in p:
+            if x.dtype != self.compute_dtype:
+                x = x.to(self.compute_dtype)
+            if bias is not None and bias.dtype != x.dtype:
+                bias = bias.to(x.dtype)
+            return torch.ops.acdm.gguf_quant_linear(
+                x, p["qdata"], self.qtype_name, self.out_features, self.in_features, bias
+            )
+        if "weight_kn" in p or self.mode == "lossless_bf16_offload":
             w_kn = p["weight_kn"]
             if x.dtype != w_kn.dtype:
                 x = x.to(w_kn.dtype)
@@ -413,6 +460,37 @@ def _resolve_block_module(root_module: nn.Module, block_prefix: str) -> Optional
     return None
 
 
+def attach_resident_gguf_layers(root_module: nn.Module, bundle) -> int:
+    """Replaces non-block quantized linear layers with VRAM-resident ACDMGGUFLinear."""
+    replaced = 0
+    for prefix, (q_u8, qtype_name, K, N, bias_gpu) in bundle.resident_quant_layers.items():
+        mod = _resolve_block_module(root_module, prefix)
+        if mod is None:
+            # Resolve parent & setattr
+            parts = prefix.split(".")
+            parent = _resolve_block_module(root_module, ".".join(parts[:-1])) if len(parts) > 1 else root_module
+            if parent is None:
+                continue
+            attr = parts[-1]
+        else:
+            parts = prefix.split(".")
+            parent = _resolve_block_module(root_module, ".".join(parts[:-1])) if len(parts) > 1 else root_module
+            if parent is None:
+                continue
+            attr = parts[-1]
+        layer = ACDMGGUFLinear(
+            in_features=K,
+            out_features=N,
+            qdata=q_u8,
+            qtype_name=qtype_name,
+            bias=bias_gpu,
+            compute_dtype=bundle.dtype,
+        )
+        setattr(parent, attr, layer)
+        replaced += 1
+    return replaced
+
+
 def attach_offload_hooks(root_module: nn.Module, prefetcher) -> list:
     """
     Replaces linear projections in offloaded transformer blocks with ACDMOffloadedLinear
@@ -430,7 +508,12 @@ def attach_offload_hooks(root_module: nn.Module, prefetcher) -> list:
             continue
 
         proxies = {}
-        for suffix, (in_f, out_f, anchor_key) in prefetcher.block_specs[b_id].items():
+        for suffix, spec_tuple in prefetcher.block_specs[b_id].items():
+            if len(spec_tuple) == 4:
+                in_f, out_f, anchor_key, qtype_name = spec_tuple
+            else:
+                in_f, out_f, anchor_key = spec_tuple
+                qtype_name = None
             # suffix may be e.g. "self_attn.q_proj"
             sub_parts = suffix.split(".")
             parent = block_mod
@@ -447,6 +530,8 @@ def attach_offload_hooks(root_module: nn.Module, prefetcher) -> list:
                 out_features=out_f,
                 x_star=x_star,
                 mode=prefetcher.mode,
+                qtype_name=qtype_name,
+                compute_dtype=prefetcher.dtype,
             )
             setattr(parent, attr_name, proxy)
             proxies[suffix] = proxy

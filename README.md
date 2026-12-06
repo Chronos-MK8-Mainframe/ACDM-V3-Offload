@@ -23,47 +23,60 @@ Instead of streaming full `BF16`/`FP16` weights over PCIe every denoising step (
 
 ---
 
-## 📊 Empirical Benchmarks (`Test_model/anima_turboV11.safetensors`, RTX 4050 Laptop `sm_89`, `BF16`)
+## 📊 Empirical Benchmarks (RTX 4050 Laptop `sm_89`, `6.00 GB` VRAM, Uncontended GPU)
 
-### 1. Full 24-Block End-to-End Inference (`M=1024`, All 10 Projections/Block)
-| Execution Mode | Peak VRAM | 24-Block Latency | Speed Retention | End-to-End Cosine Sim |
-| :--- | :---: | :---: | :---: | :---: |
-| **Full-VRAM BF16 (`cuBLAS`)** | 3,629.5 MB | 132.97 ms | 100.0% | 100.000% |
-| **Async RAM-Offload ACDM INT8 (2-Slot Ring)** | **1,474.1 MB (59.4% Saved)** | **182.69 ms** | **72.8%** | **99.9877%** |
+### 1. Live ComfyUI GGUF Generation (`Krea-2-Turbo Q5_K_M`, `8.26 GB`, `768x768`, 8 Steps, `er_sde` / `simple`, CFG `1.0`)
+Running an **`8.26 GB` Q5_K_M GGUF** DiT on a **`6.00 GB` GPU** using `qwen3vl_4b_fp8_scaled.safetensors` (TE) and `qwen_image_vae.safetensors` (VAE):
 
-### 2. Layer-Level Accuracy & Kernel Latency (`M=4096`, `BF16`)
-| Shape | Baseline cuBLAS | Naive Python INT8 | ACDM V3 Fused WMMA | **ACDM V3 Fast (Dequant+cuBLAS)** |
-| :--- | :---: | :---: | :---: | :---: |
-| **`[4096, 2048, 2048]`** (Core Linear) | 1.310 ms | 2.247 ms | 2.865 ms | **1.498 ms (1.50x vs Naive)** |
-| **`[4096, 2048, 6144]`** (Fused QKV) | 3.877 ms | 7.268 ms | 8.279 ms | **4.264 ms (1.70x vs Naive)** |
-| **`[4096, 2048, 8192]`** (MLP Up) | 5.137 ms | 9.662 ms | 10.985 ms | **5.619 ms (1.72x vs Naive)** |
+| Pipeline Mode | Sampling Time | Speed / Step | PyTorch Peak Alloc | Real `nvidia-smi` Peak (NVML) | Output Cosine Sim |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Stock `ComfyUI-GGUF` (`UnetLoaderGGUF`)** | 62.46 s | 7.81 s/it | 4,587.6 MB | 5,479.6 MB | 100.00% |
+| **`DualStreamDiTLoader` (ACDM V3 GGUF Offload)** | **29.93 s (`2.09x` faster)** | **3.74 s/it** | **1,751.8 MB** | **2,507.6 MB (`54.2%` lower)** | **99.4379%** |
 
-- **Single-Layer Mean Cosine Similarity (12 sampled Phase 2/3 layers):** **99.9980%** (`0.636%` mean relative error vs. `9.57%` with legacy INT4).
+| Stock `ComfyUI-GGUF` (`5,479.6 MB` `nvidia-smi` Peak) | ACDM V3 GGUF Async Offload (`2,507.6 MB` `nvidia-smi` Peak) |
+| :---: | :---: |
+| <img src="assets/krea2_comfyui_gguf_baseline.png" width="384" /> | <img src="assets/krea2_acdm_v3_offload.png" width="384" /> |
+| *Stock ComfyUI-GGUF (`62.46 s`)* | *ACDM V3 GGUF Offload (`29.93 s`, **2.09x faster**, `99.44%` CosSim)* |
 
-### 3. Live ComfyUI End-to-End Generation (`Anima Turbo V11`, `768x768`, 12 Steps, `er_sde` / `simple`, CFG `4.0`)
-Tested inside ComfyUI using `qwen_3_06b_base.safetensors` (TE) and `qwen_image_vae.safetensors` (VAE) on an RTX 4050 Laptop GPU (`6.00 GB` VRAM):
+### 2. Live ComfyUI Safetensors Generation (`Anima Turbo V11`, `768x768`, 8 Steps, `er_sde` / `simple`, CFG `4.0`)
+Tested inside ComfyUI using `qwen_3_06b_base.safetensors` (TE) and `qwen_image_vae.safetensors` (VAE):
 
 | Pipeline Mode | Sampling Time | Speed / Step | PyTorch Peak Alloc | Real `nvidia-smi` Peak (NVML) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Stock ComfyUI `UNETLoader` (`BF16`)** | 12.67 s | 1.06 s/it | 3,779.1 MB | 4,272.7 MB |
-| **`DualStreamDiTLoader` (ACDM V3 `INT8` Async Offload)** | **11.75 s (`1.08x` faster)** | **0.98 s/it** | **1,932.2 MB** | **2,477.0 MB (`42.0%` lower)** |
+| **Stock ComfyUI `UNETLoader` (`BF16`)** | 8.40 s | 1.05 s/it | 3,778.2 MB | 4,241.6 MB |
+| **`DualStreamDiTLoader` (ACDM V3 `INT8` Async Offload)** | **7.56 s (`1.11x` faster)** | **0.95 s/it** | **1,932.5 MB** | **2,369.6 MB (`44.1%` lower)** |
 
-| Stock ComfyUI `BF16` (`4,272.7 MB` `nvidia-smi` Peak) | ACDM V3 `INT8` Async Offload (`2,477.0 MB` `nvidia-smi` Peak) |
+| Stock ComfyUI `BF16` (`4,241.6 MB` `nvidia-smi` Peak) | ACDM V3 `INT8` Async Offload (`2,369.6 MB` `nvidia-smi` Peak) |
 | :---: | :---: |
 | <img src="assets/comfy_baseline_bf16.png" width="384" /> | <img src="assets/comfy_acdm_v3_int8_offload.png" width="384" /> |
-| *Stock BF16 baseline (`12.67 s`)* | *ACDM V3 Offload (`11.75 s`, razor-sharp, zero banding)* |
+| *Stock BF16 baseline (`8.40 s`)* | *ACDM V3 Offload (`7.56 s`, **1.11x faster**, zero banding)* |
+
+### 3. Full 24-Block End-to-End Inference (`anima_turboV11.safetensors`, `M=1024`, All 10 Projections/Block)
+| Execution Mode | Peak VRAM | 24-Block Latency | Speed Retention | End-to-End Cosine Sim |
+| :--- | :---: | :---: | :---: | :---: |
+| **Full-VRAM BF16 (`cuBLAS`)** | 3,629.5 MB | 132.73 ms | 100.0% | 100.000% |
+| **Async RAM-Offload ACDM INT8 (2-Slot Ring)** | **1,474.1 MB (59.4% Saved)** | **180.43 ms** | **73.6%** | **99.9877%** |
+
+### 4. Layer-Level Accuracy & Kernel Latency (`M=4096`, `BF16`)
+| Shape | Baseline cuBLAS | Naive Python INT8 | ACDM V3 Fused WMMA | **ACDM V3 Fast (Dequant+cuBLAS)** |
+| :--- | :---: | :---: | :---: | :---: |
+| **`[4096, 2048, 2048]`** (Core Linear) | 1.307 ms | 2.236 ms | 2.753 ms | **1.447 ms (1.55x vs Naive)** |
+| **`[4096, 2048, 6144]`** (Fused QKV) | 3.815 ms | 7.239 ms | 8.158 ms | **4.209 ms (1.72x vs Naive)** |
+| **`[4096, 2048, 8192]`** (MLP Up) | 5.075 ms | 9.625 ms | 10.800 ms | **5.540 ms (1.74x vs Naive)** |
+
+- **Single-Layer Mean Cosine Similarity (12 sampled Phase 2/3 layers):** **99.9980%** (`0.636%` mean relative error vs. `9.57%` with legacy INT4).
 
 ---
 
 ## 🛠️ Repository Architecture
 
-* [`acdm_packer.py`](./acdm_packer.py): High-accuracy Block-32 `INT8` packer (`pack_acdm_int8_weights`) and direct base-model decomposer (`decompose_safetensors_for_offload`) with automatic consecutive-cosine-similarity phase detection.
-* [`acdm_kernels.py`](./acdm_kernels.py): Auto-compiled NVRTC CUDA runtime for Ampere (`sm_80`/`sm_86`) & Ada (`sm_89`) with persistent PTX disk cache, multi-tile (`64x64`, `128x64`, `64x128`, `128x128`) `cp.async` fused WMMA kernel, autotuner, and single-pass `dequant_add` + cuBLAS fast path (`acdm::dual_stream_int8_linear`).
-* [`acdm_offload.py`](./acdm_offload.py): Asynchronous RAM-to-VRAM engine (`AsyncBlockPrefetcher`) packing per-block payloads into a single contiguous page-locked host pool (`cudaHostAlloc`) and streaming over a dedicated CUDA copy stream into a 2–3 slot VRAM ring buffer.
-* [`acdm_layers.py`](./acdm_layers.py): `ACDMLinear`, `ACDMOffloadedLinear`, `ACDMFusedQKVLinear`, `ACDMFusedGateUpLinear`, `attach_offload_hooks`, and `ACDMGraphRunner`.
-* [`ComfyUI_DualStreamCompression/`](./ComfyUI_DualStreamCompression): ComfyUI custom node (`Load High-Accuracy DiT (ACDM Offload) 🚀`) loading standard `.safetensors` models directly into the async offload engine.
-* [`tests/test_acdm_kernels.py`](./tests/test_acdm_kernels.py) & [`tests/test_offload_pipeline.py`](./tests/test_offload_pipeline.py): Automated kernel, autotuner, CUDA Graph, and multi-step async offload verification suites.
-* [`tools/test_cuda_inference.py`](./tools/test_cuda_inference.py) & [`benchmark_v3_offload.py`](./benchmark_v3_offload.py): Real-model Cosmos DiT (`Test_model/anima_turboV11.safetensors`) validation and micro-benchmark suites.
+* [`acdm_packer.py`](./acdm_packer.py): High-accuracy Block-32 `INT8` packer (`pack_acdm_int8_weights`), base `.safetensors` decomposer (`decompose_safetensors_for_offload`), and native `.gguf` decomposer (`decompose_gguf_for_offload`) with automatic consecutive-cosine-similarity phase detection.
+* [`acdm_kernels.py`](./acdm_kernels.py): Auto-compiled NVRTC CUDA runtime for Ampere (`sm_80`/`sm_86`) & Ada (`sm_89`) with persistent PTX disk cache, multi-tile (`64x64`, `128x64`, `64x128`, `128x128`) `cp.async` fused WMMA kernel, single-pass `dequant_add` + cuBLAS fast path (`acdm::dual_stream_int8_linear`), and native GGML dequantization kernels (`Q4_0`, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K` via `acdm::gguf_quant_linear`).
+* [`acdm_offload.py`](./acdm_offload.py): Asynchronous RAM-to-VRAM engine (`AsyncBlockPrefetcher`) with adaptive `cudaHostAlloc` pinned pool + pageable bounce-slot fallback, streaming over a dedicated CUDA copy stream into a 2–4 slot VRAM ring buffer.
+* [`acdm_layers.py`](./acdm_layers.py): `ACDMLinear`, `ACDMGGUFLinear`, `ACDMOffloadedLinear`, `ACDMFusedQKVLinear`, `ACDMFusedGateUpLinear`, `attach_offload_hooks`, and `ACDMGraphRunner`.
+* [`ComfyUI_DualStreamCompression/`](./ComfyUI_DualStreamCompression): ComfyUI custom node (`DualStreamDiTLoader`) using zero-RAM `meta`-skeleton instantiation for both `.safetensors` and `.gguf` checkpoints.
+* [`tests/`](./tests): [`test_acdm_kernels.py`](./tests/test_acdm_kernels.py), [`test_offload_pipeline.py`](./tests/test_offload_pipeline.py), and [`test_gguf_kernels.py`](./tests/test_gguf_kernels.py) automated CUDA kernel, GGUF parity, and multi-step async offload suites.
+* [`tools/`](./tools) & [`benchmark_v3_offload.py`](./benchmark_v3_offload.py): Real-model verification (`tools/test_cuda_inference.py`, `tools/simulate_comfyui_e2e.py`, `tools/simulate_krea2_gguf_e2e.py`).
 
 ---
 
@@ -73,13 +86,16 @@ Tested inside ComfyUI using `qwen_3_06b_base.safetensors` (TE) and `qwen_image_v
 # 1. Multi-arch CUDA kernel & autotuner unit tests
 .\.venv\Scripts\python.exe tests/test_acdm_kernels.py
 
-# 2. Async RAM-to-VRAM ring-buffer offload tests (INT8 & Lossless BF16)
+# 2. Native GGUF dequantization kernels (Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K)
+.\.venv\Scripts\python.exe tests/test_gguf_kernels.py
+
+# 3. Async RAM-to-VRAM ring-buffer offload tests (INT8 & Lossless BF16)
 .\.venv\Scripts\python.exe tests/test_offload_pipeline.py
 
-# 3. Kernel micro-benchmarks
+# 4. Kernel micro-benchmarks
 .\.venv\Scripts\python.exe benchmark_v3_offload.py
 
-# 4. Real-model 24-block offloaded inference benchmark (anima_turboV11.safetensors)
+# 5. Real-model 24-block offloaded inference benchmark (anima_turboV11.safetensors)
 .\.venv\Scripts\python.exe tools/test_cuda_inference.py
 ```
 

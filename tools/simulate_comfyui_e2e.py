@@ -101,7 +101,7 @@ def main():
     )
     prompt_neg = "worst quality, low quality"
     width, height = 768, 768
-    steps = 12
+    steps = 8
     cfg = 4.0
     seed = 206006913779084
     sampler_name = "er_sde"

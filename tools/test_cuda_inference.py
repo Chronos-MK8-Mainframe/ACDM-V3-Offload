@@ -127,7 +127,7 @@ def run_cuda_inference_tests():
         for b_id, suffix in test_targets:
             views = prefetcher.acquire_block_tensors(b_id, prefetch_ahead=False)
             v = views[suffix]
-            _, _, anchor_key = prefetcher.block_specs[b_id][suffix]
+            anchor_key = prefetcher.block_specs[b_id][suffix][2]
             x_star = prefetcher.anchors[anchor_key]
 
             orig_w = f_orig.get_tensor(f"model.diffusion_model.blocks.{b_id}.{suffix}.weight").to(device=device, dtype=dtype)

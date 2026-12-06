@@ -32,6 +32,7 @@ _AUTOTUNE_PATH = os.path.join(_CACHE_DIR, "autotune_v3.json")
 
 _MODULE_CACHE: Dict[str, Tuple[ctypes.c_void_p, Dict[str, Tuple[ctypes.c_void_p, int, int, int, int]]]] = {}
 _DEQUANT_KERNELS: Dict[str, Dict[str, ctypes.c_void_p]] = {}
+_GGUF_KERNELS: Dict[str, Dict[str, ctypes.c_void_p]] = {}
 _SCRATCHPAD_CACHE: Dict[Tuple[int, torch.dtype], torch.Tensor] = {}
 _AUTOTUNE_CACHE: Dict[str, Tuple[int, int, int]] = {}
 _AUTOTUNE_LOADED = False
@@ -579,6 +580,160 @@ extern "C" __global__ void acdm_v3_dequant_add_bf16(
 ) {
     acdm_dequant_add_impl<__nv_bfloat16>(X_star, delta_int8, delta_scales, W_out, K, N);
 }
+
+// =====================================================================
+// Native GGUF Dequantization Kernels (Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K)
+// =====================================================================
+
+__device__ __forceinline__ float load_f16_unaligned(const unsigned char* p) {
+    unsigned short bits = static_cast<unsigned short>(p[0]) | (static_cast<unsigned short>(p[1]) << 8);
+    return __half2float(*reinterpret_cast<const half*>(&bits));
+}
+
+__device__ __forceinline__ void decode_k_scale_min(const unsigned char* scales, int sb, int& sc, int& m) {
+    if (sb < 4) {
+        sc = scales[sb] & 63;
+        m = scales[sb + 4] & 63;
+    } else {
+        sc = (scales[sb + 4] & 0x0F) | ((scales[sb - 4] >> 6) << 4);
+        m = (scales[sb + 4] >> 4) | ((scales[sb] >> 6) << 4);
+    }
+}
+
+template <typename T>
+__device__ void gguf_dequant_q8_0_impl(const unsigned char* __restrict__ qdata, T* __restrict__ W_out, int total) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int b = idx >> 5;
+    int l = idx & 31;
+    const unsigned char* blk = qdata + static_cast<size_t>(b) * 34;
+    float d = load_f16_unaligned(blk);
+    int q = static_cast<int>(reinterpret_cast<const signed char*>(blk + 2)[l]);
+    W_out[idx] = from_float<T>(d * static_cast<float>(q));
+}
+
+template <typename T>
+__device__ void gguf_dequant_q4_0_impl(const unsigned char* __restrict__ qdata, T* __restrict__ W_out, int total) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int b = idx >> 5;
+    int l = idx & 31;
+    const unsigned char* blk = qdata + static_cast<size_t>(b) * 18;
+    float d = load_f16_unaligned(blk);
+    unsigned char qbyte = blk[2 + (l & 15)];
+    int nib = (l < 16) ? (qbyte & 0x0F) : (qbyte >> 4);
+    W_out[idx] = from_float<T>(d * static_cast<float>(nib - 8));
+}
+
+template <typename T>
+__device__ void gguf_dequant_q5_0_impl(const unsigned char* __restrict__ qdata, T* __restrict__ W_out, int total) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int b = idx >> 5;
+    int l = idx & 31;
+    const unsigned char* blk = qdata + static_cast<size_t>(b) * 22;
+    float d = load_f16_unaligned(blk);
+    unsigned int qh = static_cast<unsigned int>(blk[2]) |
+                      (static_cast<unsigned int>(blk[3]) << 8) |
+                      (static_cast<unsigned int>(blk[4]) << 16) |
+                      (static_cast<unsigned int>(blk[5]) << 24);
+    unsigned char qbyte = blk[6 + (l & 15)];
+    int ql = (l < 16) ? (qbyte & 0x0F) : (qbyte >> 4);
+    int qh_bit = (qh >> l) & 1;
+    int q = (ql | (qh_bit << 4)) - 16;
+    W_out[idx] = from_float<T>(d * static_cast<float>(q));
+}
+
+template <typename T>
+__device__ void gguf_dequant_q4_k_impl(const unsigned char* __restrict__ qdata, T* __restrict__ W_out, int total) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int b = idx >> 8;
+    int rem = idx & 255;
+    const unsigned char* blk = qdata + static_cast<size_t>(b) * 144;
+    float d = load_f16_unaligned(blk);
+    float dmin = load_f16_unaligned(blk + 2);
+    const unsigned char* scales = blk + 4;
+    const unsigned char* qs = blk + 16;
+
+    int sb = rem >> 5;
+    int l = rem & 31;
+    unsigned char qbyte = qs[(sb >> 1) * 32 + l];
+    int q = (sb & 1) ? (qbyte >> 4) : (qbyte & 0x0F);
+
+    int sc, m;
+    decode_k_scale_min(scales, sb, sc, m);
+    W_out[idx] = from_float<T>(d * static_cast<float>(sc) * static_cast<float>(q) - dmin * static_cast<float>(m));
+}
+
+template <typename T>
+__device__ void gguf_dequant_q5_k_impl(const unsigned char* __restrict__ qdata, T* __restrict__ W_out, int total) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int b = idx >> 8;
+    int rem = idx & 255;
+    const unsigned char* blk = qdata + static_cast<size_t>(b) * 176;
+    float d = load_f16_unaligned(blk);
+    float dmin = load_f16_unaligned(blk + 2);
+    const unsigned char* scales = blk + 4;
+    const unsigned char* qh = blk + 16;
+    const unsigned char* qs = blk + 48;
+
+    int sb = rem >> 5;
+    int l = rem & 31;
+    unsigned char qbyte = qs[(sb >> 1) * 32 + l];
+    int ql = (sb & 1) ? (qbyte >> 4) : (qbyte & 0x0F);
+    int qh_bit = (qh[l] >> sb) & 1;
+    int q = ql | (qh_bit << 4);
+
+    int sc, m;
+    decode_k_scale_min(scales, sb, sc, m);
+    W_out[idx] = from_float<T>(d * static_cast<float>(sc) * static_cast<float>(q) - dmin * static_cast<float>(m));
+}
+
+template <typename T>
+__device__ void gguf_dequant_q6_k_impl(const unsigned char* __restrict__ qdata, T* __restrict__ W_out, int total) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int b = idx >> 8;
+    int rem = idx & 255;
+    const unsigned char* blk = qdata + static_cast<size_t>(b) * 210;
+    const unsigned char* ql = blk;
+    const unsigned char* qh = blk + 128;
+    const signed char* scales = reinterpret_cast<const signed char*>(blk + 192);
+    float d = load_f16_unaligned(blk + 208);
+
+    int half_idx = rem >> 7;
+    int r128 = rem & 127;
+    int quad = r128 >> 5;
+    int l = r128 & 31;
+
+    unsigned char ql_byte = ql[half_idx * 64 + (quad & 1) * 32 + l];
+    int ql_nib = (ql_byte >> ((quad >> 1) * 4)) & 0x0F;
+    unsigned char qh_byte = qh[half_idx * 32 + l];
+    int qh_bits = (qh_byte >> (quad * 2)) & 0x03;
+    int q = (ql_nib | (qh_bits << 4)) - 32;
+    float sc = d * static_cast<float>(scales[rem >> 4]);
+    W_out[idx] = from_float<T>(sc * static_cast<float>(q));
+}
+
+#define DECLARE_GGUF_DEQUANT(NAME, IMPL, T) \
+extern "C" __global__ void NAME(const unsigned char* __restrict__ qdata, T* __restrict__ W_out, int total) { \
+    IMPL<T>(qdata, W_out, total); \
+}
+
+DECLARE_GGUF_DEQUANT(gguf_dequant_q8_0_fp16, gguf_dequant_q8_0_impl, half)
+DECLARE_GGUF_DEQUANT(gguf_dequant_q8_0_bf16, gguf_dequant_q8_0_impl, __nv_bfloat16)
+DECLARE_GGUF_DEQUANT(gguf_dequant_q4_0_fp16, gguf_dequant_q4_0_impl, half)
+DECLARE_GGUF_DEQUANT(gguf_dequant_q4_0_bf16, gguf_dequant_q4_0_impl, __nv_bfloat16)
+DECLARE_GGUF_DEQUANT(gguf_dequant_q5_0_fp16, gguf_dequant_q5_0_impl, half)
+DECLARE_GGUF_DEQUANT(gguf_dequant_q5_0_bf16, gguf_dequant_q5_0_impl, __nv_bfloat16)
+DECLARE_GGUF_DEQUANT(gguf_dequant_q4_k_fp16, gguf_dequant_q4_k_impl, half)
+DECLARE_GGUF_DEQUANT(gguf_dequant_q4_k_bf16, gguf_dequant_q4_k_impl, __nv_bfloat16)
+DECLARE_GGUF_DEQUANT(gguf_dequant_q5_k_fp16, gguf_dequant_q5_k_impl, half)
+DECLARE_GGUF_DEQUANT(gguf_dequant_q5_k_bf16, gguf_dequant_q5_k_impl, __nv_bfloat16)
+DECLARE_GGUF_DEQUANT(gguf_dequant_q6_k_fp16, gguf_dequant_q6_k_impl, half)
+DECLARE_GGUF_DEQUANT(gguf_dequant_q6_k_bf16, gguf_dequant_q6_k_impl, __nv_bfloat16)
 '''
 
 
@@ -769,7 +924,18 @@ def _ensure_module_loaded(device_idx: int) -> Dict[str, Tuple[ctypes.c_void_p, i
             raise RuntimeError(f"cuModuleGetFunction for {dq_name} failed: {res}")
         dq_dict[dtype_str] = dq_func
 
+    gguf_dict: Dict[str, ctypes.c_void_p] = {}
+    for qname in ("q8_0", "q4_0", "q5_0", "q4_k", "q5_k", "q6_k"):
+        for dtype_str in ("fp16", "bf16"):
+            fn_name = f"gguf_dequant_{qname}_{dtype_str}"
+            fn_ptr = ctypes.c_void_p()
+            res = nvcuda.cuModuleGetFunction(ctypes.byref(fn_ptr), module, fn_name.encode("utf-8"))
+            if res != 0:
+                raise RuntimeError(f"cuModuleGetFunction for {fn_name} failed: {res}")
+            gguf_dict[f"{qname}_{dtype_str}"] = fn_ptr
+
     _DEQUANT_KERNELS[cache_key] = dq_dict
+    _GGUF_KERNELS[cache_key] = gguf_dict
     _MODULE_CACHE[cache_key] = (module, k_dict)
     return k_dict
 
@@ -1150,3 +1316,112 @@ def _(x, x_star, delta_int8, delta_scales, bias=None):
     if bias is not None:
         assert bias.ndim == 1 and bias.shape[0] == N, f"bias shape {bias.shape} != ({N},)"
     return x.new_empty((*x.shape[:-1], N))
+
+
+GGUF_QTYPE_ID_TO_NAME = {
+    2: "q4_0",
+    6: "q5_0",
+    8: "q8_0",
+    12: "q4_k",
+    13: "q5_k",
+    14: "q6_k",
+}
+
+
+def gguf_dequant_to_buffer(
+    qdata: torch.Tensor,
+    qtype_name: str,
+    out_features: int,
+    in_features: int,
+    dtype: torch.dtype,
+    out_buf: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """
+    Dequantizes raw packed GGML bytes on CUDA directly into a reusable [out_features, in_features]
+    BF16/FP16 scratchpad using auto-compiled NVRTC kernels for sm_80/sm_86/sm_89.
+    """
+    qkey = qtype_name.lower()
+    device_idx = qdata.device.index if qdata.device.index is not None else 0
+    props = torch.cuda.get_device_properties(device_idx)
+    cache_key = f"{device_idx}_compute_{props.major}{props.minor}"
+    _ensure_module_loaded(device_idx)
+
+    dtype_str = "bf16" if dtype == torch.bfloat16 else "fp16"
+    fn_key = f"{qkey}_{dtype_str}"
+    if fn_key not in _GGUF_KERNELS[cache_key]:
+        raise ValueError(f"Unsupported GGUF quant type '{qtype_name}' for CUDA kernel.")
+    fn_ptr = _GGUF_KERNELS[cache_key][fn_key]
+
+    total = out_features * in_features
+    if out_buf is None:
+        # Cap persistent scratchpad at 128M elems (~256 MB); larger one-off layers (e.g. tproj.1) use transient buf
+        if total <= 128 * 1024 * 1024:
+            scratch = _get_scratchpad(qdata.device, dtype, total)
+            w_nk = scratch[:total].view(out_features, in_features)
+        else:
+            w_nk = torch.empty((out_features, in_features), device=qdata.device, dtype=dtype)
+    else:
+        w_nk = out_buf[:total].view(out_features, in_features)
+
+    threads = 256
+    grid_x = (total + threads - 1) // threads
+    kernel_args = [
+        ctypes.c_uint64(qdata.data_ptr()),
+        ctypes.c_uint64(w_nk.data_ptr()),
+        ctypes.c_int32(total),
+    ]
+    args_ptrs = (ctypes.c_void_p * len(kernel_args))(
+        *[ctypes.cast(ctypes.byref(arg), ctypes.c_void_p) for arg in kernel_args]
+    )
+    nvcuda = _get_cuda_driver()
+    stream = ctypes.c_void_p(torch.cuda.current_stream(qdata.device).cuda_stream)
+    res = nvcuda.cuLaunchKernel(
+        fn_ptr,
+        grid_x, 1, 1,
+        threads, 1, 1,
+        0, stream,
+        args_ptrs, None,
+    )
+    if res != 0:
+        raise RuntimeError(f"cuLaunchKernel ({fn_key}) failed with error code {res}")
+    return w_nk
+
+
+@torch.library.custom_op("acdm::gguf_quant_linear", mutates_args=())
+def gguf_quant_linear(
+    x: torch.Tensor,
+    qdata: torch.Tensor,
+    qtype_name: str,
+    out_features: int,
+    in_features: int,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """
+    Single-pass NVRTC GGUF dequantize-to-scratchpad + native cuBLAS linear projection.
+    Supports Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, and Q6_K on RTX 30/40-series GPUs.
+    """
+    orig_shape = x.shape
+    x_2d = x.reshape(-1, orig_shape[-1]).contiguous()
+    assert x_2d.shape[-1] == in_features, f"Dim mismatch: x K={x_2d.shape[-1]} vs {in_features}"
+
+    if x.is_cuda:
+        w_nk = gguf_dequant_to_buffer(qdata.contiguous(), qtype_name, out_features, in_features, x.dtype)
+        out = torch.nn.functional.linear(x_2d, w_nk, bias)
+    else:
+        import gguf
+        qtype_enum = getattr(gguf.GGMLQuantizationType, qtype_name.upper())
+        arr = gguf.quants.dequantize(qdata.cpu().numpy(), qtype_enum)
+        w_nk = torch.from_numpy(arr).reshape(out_features, in_features).to(torch.float32)
+        out = torch.matmul(x_2d.float(), w_nk.t())
+        if bias is not None:
+            out += bias.float()
+        out = out.to(x.dtype)
+
+    return out.reshape(*orig_shape[:-1], out_features)
+
+
+@gguf_quant_linear.register_fake
+def _(x, qdata, qtype_name, out_features, in_features, bias=None):
+    assert x.ndim >= 1
+    assert x.shape[-1] == in_features
+    return x.new_empty((*x.shape[:-1], out_features))

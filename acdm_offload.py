@@ -31,7 +31,8 @@ class _TensorSliceMeta:
 class _PackedHostBlock:
     block_id: int
     total_bytes: int
-    host_buffer: torch.Tensor  # 1D uint8 pinned CPU buffer
+    host_buffer: torch.Tensor  # 1D uint8 CPU buffer (pinned if within OS budget, else pageable)
+    is_pinned: bool
     layout: Dict[str, Dict[str, _TensorSliceMeta]]  # suffix -> field -> meta
 
 
@@ -61,9 +62,9 @@ class AsyncBlockPrefetcher:
         self.block_order = sorted(bundle.block_layers.keys())
         self.block_index_map = {b_id: idx for idx, b_id in enumerate(self.block_order)}
         # Lightweight metadata without retaining duplicate host tensor references
-        self.block_specs: Dict[int, Dict[str, Tuple[int, int, Optional[str]]]] = {
+        self.block_specs: Dict[int, Dict[str, Tuple[int, int, Optional[str], Optional[str]]]] = {
             b_id: {
-                suffix: (spec.in_features, spec.out_features, spec.anchor_key)
+                suffix: (spec.in_features, spec.out_features, spec.anchor_key, spec.qtype_name)
                 for suffix, spec in specs.items()
             }
             for b_id, specs in bundle.block_layers.items()
@@ -83,10 +84,20 @@ class AsyncBlockPrefetcher:
             self._prefetched_blocks = set()
             return
 
-        # Pack each block's host tensors into a single contiguous pinned-RAM pool (1 cudaHostAlloc)
-        staged_cpu_blocks: List[Tuple[int, int, torch.Tensor, Dict[str, Dict[str, _TensorSliceMeta]]]] = []
-        total_pool_bytes = 0
+        # Determine safe OS pin_memory budget so WDDM/16GB systems never hit cudaHostAlloc OOM
+        pin_budget_bytes = 4 * 1024**3
+        try:
+            import psutil
+            vm = psutil.virtual_memory()
+            # Keep at least 5.5 GB unpinned for OS, TE/VAE, and ComfyUI overhead
+            pin_budget_bytes = max(512 * 1024**2, min(int(vm.available * 0.55), int(vm.total * 0.45)))
+        except Exception:
+            pass
 
+        pinned_used = 0
+        has_unpinned = False
+
+        # Pack each block into one contiguous buffer and immediately release source refs (1x RAM only)
         for b_id in self.block_order:
             specs = bundle.block_layers[b_id]
             offset = 0
@@ -100,6 +111,7 @@ class AsyncBlockPrefetcher:
                     ("delta_int8", spec.delta_int8_cpu),
                     ("delta_scales", spec.delta_scales_cpu),
                     ("weight_kn", spec.weight_kn_cpu),
+                    ("qdata", spec.qdata_cpu),
                     ("bias", spec.bias_cpu),
                 ]
                 for fname, t in fields:
@@ -117,33 +129,50 @@ class AsyncBlockPrefetcher:
                     pending_copies.append((offset, nb, t_c))
                     offset += _align16(nb)
                 layout[suffix] = s_layout
+                # Release per-layer host refs so peak CPU RAM never doubles
+                spec.delta_int8_cpu = None
+                spec.delta_scales_cpu = None
+                spec.weight_kn_cpu = None
+                spec.qdata_cpu = None
+                spec.bias_cpu = None
 
             total_bytes = _align16(offset)
             self.max_block_bytes = max(self.max_block_bytes, total_bytes)
 
-            block_cpu_buf = torch.empty(total_bytes, dtype=torch.uint8)
+            block_buf = torch.empty(max(16, total_bytes), dtype=torch.uint8)
             for off, nb, t_c in pending_copies:
-                block_cpu_buf[off : off + nb].copy_(t_c.view(torch.uint8).reshape(-1))
+                block_buf[off : off + nb].copy_(t_c.view(torch.uint8).reshape(-1))
+            del pending_copies
 
-            staged_cpu_blocks.append((b_id, total_bytes, block_cpu_buf, layout))
-            total_pool_bytes += total_bytes
+            is_pinned = False
+            if torch.cuda.is_available() and (pinned_used + total_bytes) <= pin_budget_bytes:
+                try:
+                    block_buf = block_buf.pin_memory()
+                    is_pinned = True
+                    pinned_used += total_bytes
+                except Exception:
+                    is_pinned = False
+            if not is_pinned:
+                has_unpinned = True
 
-        # Single contiguous page-locked host allocation for all offloaded blocks
-        self._pinned_pool = torch.empty(max(16, total_pool_bytes), dtype=torch.uint8)
-        if torch.cuda.is_available():
-            self._pinned_pool = self._pinned_pool.pin_memory()
-
-        pool_off = 0
-        for b_id, total_bytes, block_cpu_buf, layout in staged_cpu_blocks:
-            host_view = self._pinned_pool[pool_off : pool_off + total_bytes]
-            host_view.copy_(block_cpu_buf)
-            pool_off += total_bytes
             self.host_blocks[b_id] = _PackedHostBlock(
                 block_id=b_id,
                 total_bytes=total_bytes,
-                host_buffer=host_view,
+                host_buffer=block_buf,
+                is_pinned=is_pinned,
                 layout=layout,
             )
+
+        # Allocate pinned bounce slots only if any blocks fell back to pageable RAM
+        self.bounce_slots: List[torch.Tensor] = []
+        if has_unpinned and torch.cuda.is_available():
+            try:
+                self.bounce_slots = [
+                    torch.empty(max(16, self.max_block_bytes), dtype=torch.uint8).pin_memory()
+                    for _ in range(self.num_slots)
+                ]
+            except Exception:
+                self.bounce_slots = []
 
         # Allocate reusable VRAM ring-buffer slots
         self.staging_slots = [
@@ -174,10 +203,19 @@ class AsyncBlockPrefetcher:
 
         hb = self.host_blocks[block_id]
         slot_buf = self.staging_slots[slot][: hb.total_bytes]
-        with torch.cuda.stream(self.copy_stream):
-            self.copy_stream.wait_event(self.compute_done_events[slot])
-            slot_buf.copy_(hb.host_buffer, non_blocking=True)
-            self.copy_ready_events[slot].record(self.copy_stream)
+        if hb.is_pinned or not self.bounce_slots:
+            src_buf = hb.host_buffer[: hb.total_bytes]
+            with torch.cuda.stream(self.copy_stream):
+                self.copy_stream.wait_event(self.compute_done_events[slot])
+                slot_buf.copy_(src_buf, non_blocking=hb.is_pinned)
+                self.copy_ready_events[slot].record(self.copy_stream)
+        else:
+            bounce = self.bounce_slots[slot][: hb.total_bytes]
+            self.compute_done_events[slot].synchronize()
+            bounce.copy_(hb.host_buffer[: hb.total_bytes])
+            with torch.cuda.stream(self.copy_stream):
+                slot_buf.copy_(bounce, non_blocking=True)
+                self.copy_ready_events[slot].record(self.copy_stream)
 
         self._slot_owner[slot] = block_id
         self._prefetched_blocks.add(block_id)
@@ -209,6 +247,8 @@ class AsyncBlockPrefetcher:
                     entry["delta_scales"] = spec.delta_scales_cpu
                 if spec.weight_kn_cpu is not None:
                     entry["weight_kn"] = spec.weight_kn_cpu
+                if spec.qdata_cpu is not None:
+                    entry["qdata"] = spec.qdata_cpu
                 if spec.bias_cpu is not None:
                     entry["bias"] = spec.bias_cpu
                 out[suffix] = entry

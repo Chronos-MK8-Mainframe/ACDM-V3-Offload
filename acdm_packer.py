@@ -97,11 +97,13 @@ class OffloadedLayerSpec:
     layer_name: str
     in_features: int
     out_features: int
-    anchor_key: Optional[str]  # None in lossless_bf16_offload mode
-    delta_int8_cpu: Optional[torch.Tensor] = None    # [K, N] int8 pinned
-    delta_scales_cpu: Optional[torch.Tensor] = None  # [K // 32, N] dtype pinned
-    weight_kn_cpu: Optional[torch.Tensor] = None     # [K, N] dtype pinned (lossless mode)
-    bias_cpu: Optional[torch.Tensor] = None          # [N] dtype pinned or resident
+    anchor_key: Optional[str]  # None in lossless_bf16_offload or gguf_offload mode
+    delta_int8_cpu: Optional[torch.Tensor] = None    # [K, N] int8
+    delta_scales_cpu: Optional[torch.Tensor] = None  # [K // 32, N] dtype
+    weight_kn_cpu: Optional[torch.Tensor] = None     # [K, N] dtype (lossless mode)
+    qdata_cpu: Optional[torch.Tensor] = None         # 1D uint8 raw GGML bytes (gguf_offload mode)
+    qtype_name: Optional[str] = None                 # e.g. "q5_k", "q6_k", "q4_k", "q8_0"
+    bias_cpu: Optional[torch.Tensor] = None          # [N] dtype
 
 
 @dataclass
@@ -124,6 +126,7 @@ class OffloadModelBundle:
     mode: str
     dtype: torch.dtype
     stats: Dict[str, float] = field(default_factory=dict)
+    resident_quant_layers: Dict[str, Tuple[torch.Tensor, str, int, int, Optional[torch.Tensor]]] = field(default_factory=dict)
 
 
 def detect_transformer_phases(
@@ -410,4 +413,202 @@ def decompose_safetensors_for_offload(
         mode=mode,
         dtype=dtype,
         stats=stats,
+    )
+
+
+def _gguf_tensor_to_torch(t, shape_nk: Tuple[int, ...], target_dtype: torch.dtype) -> torch.Tensor:
+    import gguf
+    import numpy as np
+
+    qtype = t.tensor_type
+    if qtype == gguf.GGMLQuantizationType.BF16:
+        arr = np.frombuffer(t.data, dtype=np.uint16).reshape(shape_nk).copy()
+        return torch.from_numpy(arr).view(torch.bfloat16).to(target_dtype)
+    if qtype == gguf.GGMLQuantizationType.F32:
+        arr = np.array(t.data, dtype=np.float32, copy=True).reshape(shape_nk)
+        return torch.from_numpy(arr).to(target_dtype)
+    if qtype == gguf.GGMLQuantizationType.F16:
+        arr = np.array(t.data, dtype=np.float16, copy=True).reshape(shape_nk)
+        return torch.from_numpy(arr).to(target_dtype)
+    deq = gguf.quants.dequantize(t.data, qtype).reshape(shape_nk)
+    return torch.from_numpy(np.array(deq, dtype=np.float32, copy=True)).to(target_dtype)
+
+
+def decompose_gguf_for_offload(
+    model_path: str,
+    device: str | torch.device = "cuda",
+    dtype: torch.dtype = torch.bfloat16,
+    keep_phase1_resident: bool = False,
+) -> OffloadModelBundle:
+    """
+    Loads a quantized GGUF diffusion model (e.g. Q5_K_M, Q4_K_M, Q6_K, Q8_0) directly into
+    the V3 async RAM-to-VRAM offload engine.
+    - Offloaded block 2D weights remain in native packed GGML bytes in page-locked System RAM
+      (100% faithful to the GGUF weights, minimal PCIe traffic).
+    - Non-block tensors (norms, embeddings, final head) and optional early Phase 1 blocks
+      are dequantized once and kept resident in VRAM.
+    """
+    import gguf
+    import numpy as np
+
+    target_device = torch.device(device)
+    reader = gguf.GGUFReader(model_path)
+    tensor_map = {t.name: t for t in reader.tensors}
+
+    supported_qtypes = {
+        gguf.GGMLQuantizationType.Q4_0,
+        gguf.GGMLQuantizationType.Q5_0,
+        gguf.GGMLQuantizationType.Q8_0,
+        gguf.GGMLQuantizationType.Q4_K,
+        gguf.GGMLQuantizationType.Q5_K,
+        gguf.GGMLQuantizationType.Q6_K,
+    }
+
+    # Resolve logical [N, K] shapes (checking ComfyUI orig_shape metadata if present)
+    tensor_shapes: Dict[str, Tuple[int, ...]] = {}
+    for t in reader.tensors:
+        orig_field = reader.get_field(f"comfy.gguf.orig_shape.{t.name}")
+        if orig_field is not None and len(orig_field.types) == 2:
+            shape = tuple(int(orig_field.parts[idx][0]) for idx in orig_field.data)
+        else:
+            shape = tuple(int(d) for d in reversed(t.shape))
+        tensor_shapes[t.name] = shape
+
+    # Group transformer block families (supports single_blocks + double_blocks, blocks, etc.)
+    families: Dict[str, Dict[int, Dict[str, str]]] = {}
+    for t in reader.tensors:
+        m = BLOCK_KEY_PATTERN.match(t.name)
+        if not m:
+            continue
+        prefix_root, b_str, suffix = m.groups()
+        b_id = int(b_str)
+        shape = tensor_shapes[t.name]
+        if len(shape) != 2:
+            continue
+        N, K = shape[0], shape[1]
+        if K < 64 or N < 64:
+            continue
+        families.setdefault(prefix_root, {}).setdefault(b_id, {})[suffix] = t.name
+
+    # Offload all substantial block families (>= 4 blocks)
+    offload_families = sorted([r for r, bmap in families.items() if len(bmap) >= 4])
+    if not offload_families:
+        raise ValueError(f"No offloadable transformer block families found in {model_path}")
+
+    block_layers: Dict[int, Dict[str, OffloadedLayerSpec]] = {}
+    block_prefix_map: Dict[int, str] = {}
+    phase_map: Dict[int, str] = {}
+    resident_tensors: Dict[str, torch.Tensor] = {}
+    consumed_keys = set()
+
+    seq_id = 0
+    for root in offload_families:
+        bmap = families[root]
+        sorted_bids = sorted(bmap.keys())
+        # Optionally keep first 2 blocks of each large family resident
+        p1_count = 2 if (keep_phase1_resident and len(sorted_bids) >= 8) else 0
+        for idx, b_id in enumerate(sorted_bids):
+            if idx < p1_count:
+                continue
+            cur_id = seq_id
+            seq_id += 1
+            block_prefix_map[cur_id] = f"{root}.{b_id}"
+            phase_map[cur_id] = "gguf_offload"
+
+            for suffix, w_key in bmap[b_id].items():
+                t = tensor_map[w_key]
+                N, K = tensor_shapes[w_key]
+                bias_key = w_key[:-7] + ".bias"
+                bias_cpu = None
+                if bias_key in tensor_map:
+                    consumed_keys.add(bias_key)
+                    bias_cpu = _gguf_tensor_to_torch(
+                        tensor_map[bias_key], tensor_shapes[bias_key], dtype
+                    ).contiguous()
+
+                if t.tensor_type in supported_qtypes:
+                    consumed_keys.add(w_key)
+                    q_u8 = torch.from_numpy(np.ascontiguousarray(t.data.view(np.uint8).reshape(-1)).copy())
+                    spec = OffloadedLayerSpec(
+                        layer_name=f"{root}.{b_id}.{suffix}",
+                        in_features=K,
+                        out_features=N,
+                        anchor_key=None,
+                        qdata_cpu=q_u8,
+                        qtype_name=t.tensor_type.name.lower(),
+                        bias_cpu=bias_cpu,
+                    )
+                    block_layers.setdefault(cur_id, {})[suffix] = spec
+                elif t.tensor_type in (
+                    gguf.GGMLQuantizationType.F32,
+                    gguf.GGMLQuantizationType.F16,
+                    gguf.GGMLQuantizationType.BF16,
+                ):
+                    consumed_keys.add(w_key)
+                    w_nk = _gguf_tensor_to_torch(t, (N, K), dtype)
+                    spec = OffloadedLayerSpec(
+                        layer_name=f"{root}.{b_id}.{suffix}",
+                        in_features=K,
+                        out_features=N,
+                        anchor_key=None,
+                        weight_kn_cpu=w_nk.t().contiguous(),
+                        bias_cpu=bias_cpu,
+                    )
+                    block_layers.setdefault(cur_id, {})[suffix] = spec
+
+    # Remaining tensors (norms, embeddings, final layer, Phase 1 if kept) stay VRAM-resident
+    # Keep quantized 2D non-block .weight tensors in native GGUF bytes on GPU to save VRAM
+    resident_quant_layers: Dict[str, Tuple[torch.Tensor, str, int, int, Optional[torch.Tensor]]] = {}
+    for t in reader.tensors:
+        if t.name in consumed_keys:
+            continue
+        shape = tensor_shapes[t.name]
+        if t.name.endswith(".weight") and len(shape) == 2 and t.tensor_type in supported_qtypes:
+            N, K = shape
+            prefix = t.name[:-7]
+            bias_key = prefix + ".bias"
+            bias_gpu = None
+            if bias_key in tensor_map and bias_key not in consumed_keys:
+                consumed_keys.add(bias_key)
+                bias_gpu = _gguf_tensor_to_torch(
+                    tensor_map[bias_key], tensor_shapes[bias_key], dtype
+                ).to(device=target_device).contiguous()
+            q_u8 = torch.from_numpy(np.ascontiguousarray(t.data.view(np.uint8).reshape(-1)).copy()).to(device=target_device)
+            resident_quant_layers[prefix] = (q_u8, t.tensor_type.name.lower(), K, N, bias_gpu)
+            consumed_keys.add(t.name)
+            continue
+        res_t = _gguf_tensor_to_torch(t, shape, dtype)
+        resident_tensors[t.name] = res_t.to(device=target_device).contiguous()
+
+    resident_bytes = sum(t.numel() * t.element_size() for t in resident_tensors.values())
+    for q_u8, _, _, _, b_gpu in resident_quant_layers.values():
+        resident_bytes += q_u8.numel() * q_u8.element_size()
+        if b_gpu is not None:
+            resident_bytes += b_gpu.numel() * b_gpu.element_size()
+    pinned_bytes = 0
+    for b_dict in block_layers.values():
+        for spec in b_dict.values():
+            for ten in (spec.qdata_cpu, spec.weight_kn_cpu, spec.bias_cpu):
+                if ten is not None:
+                    pinned_bytes += ten.numel() * ten.element_size()
+
+    stats = {
+        "num_blocks_total": float(sum(len(families[r]) for r in offload_families)),
+        "num_blocks_offloaded": float(len(block_layers)),
+        "num_anchors": 0.0,
+        "anchor_vram_mb": 0.0,
+        "resident_vram_mb": resident_bytes / (1024**2),
+        "pinned_ram_mb": pinned_bytes / (1024**2),
+    }
+
+    return OffloadModelBundle(
+        anchors={},
+        block_layers=block_layers,
+        resident_tensors=resident_tensors,
+        phase_map=phase_map,
+        block_prefix_map=block_prefix_map,
+        mode="gguf_offload",
+        dtype=dtype,
+        stats=stats,
+        resident_quant_layers=resident_quant_layers,
     )

@@ -8,12 +8,16 @@ __pycache__/
 
 # Large model binaries (>100MB cannot be pushed to standard Git)
 *.safetensors
+*.gguf
 *.bin
 *.pt
 *.pth
 *.ckpt
 Test_model/*.safetensors
+Test_model/*.gguf
+Test_outputs/
 
-# OS metadata
+# OS & Cache metadata
+.acdm_cache/
 .DS_Store
 Thumbs.db

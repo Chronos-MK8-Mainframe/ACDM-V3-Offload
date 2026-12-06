@@ -1,4 +1,4 @@
-# ACDM: Anchor-Compressed Delta Models for Diffusion Transformers
+# ACDM V3: High-Accuracy Offloaded Diffusion Transformer Inference
 
 <div align="center">
 
@@ -13,124 +13,75 @@
 
 ## 📌 Executive Summary
 
-**ACDM (Anchor-Compressed Delta Models)** is a novel structural compression architecture designed specifically for deep **Diffusion Transformers (DiTs)** (such as NVIDIA Cosmos, Flux.1, and Stable Diffusion 3).
+**ACDM V3 (Anchor-Compressed Delta Models — High-Accuracy Offloaded Inference)** shifts focus from aggressive lossy compression to **near-lossless, VRAM-minimized inference via asynchronous RAM-to-VRAM offloading** paired with **auto-compiled, auto-tuned CUDA kernels for NVIDIA RTX 30-series (Ampere `sm_80`/`sm_86`) and RTX 40-series (Ada Lovelace `sm_89`) GPUs**.
 
-Unlike traditional quantization methods (such as standard AWQ, GPTQ, or GGUF Q4) that treat every weight matrix in isolation, **ACDM exploits cross-layer depth redundancy**:
-1. **Dynamic Phase Anchors ($X^*$):** Extracts shared, high-precision (FP16/BF16) geometric foundation anchors across coherent depth regimes of the transformer.
-2. **Micro-Scaled Residual Deltas ($\Delta_i$):** Quantizes only the zero-centered layer-specific variation using **Block-32 INT4 micro-quantization** (4 bits per weight with 32-element grouping).
-3. **Pristine I/O Protection:** Keeps sensitive input patch adapters and output decoders at 100% original precision to avoid prompt comprehension drift and visual collapse.
-
-Tested empirically on the 4-Billion parameter **NVIDIA Cosmos DiT architecture (`anima_turboV11`)**, ACDM cuts the model size **from 3.90 GB down to 2.11 GB (45.9% VRAM reduction)** while maintaining **>99.5% cosine similarity** and producing crisp, artifact-free visual generations.
-
----
-
-## 🔬 Mathematical Formulation
-
-Given $n$ weight matrices $A_1, A_2, \dots, A_n \in \mathbb{R}^{m \times k}$ across a functional transformer phase:
-
-$$X^* = \frac{1}{n} \sum_{i=1}^{n} A_i$$
-
-$$\Delta_i = A_i - X^*$$
-
-$$\hat{A}_i = X^*_{\text{FP16}} + \mathcal{Q}_4(\Delta_i)$$
-
-Where $\mathcal{Q}_4(\cdot)$ represents signed 4-bit block quantization with per-32-element dynamic scaling:
-$$\mathcal{Q}_4(x) = \text{clamp}\left(\text{round}\left(\frac{x}{S_{\text{block}}}\right), -8, 7\right) \times S_{\text{block}}$$
-
-Because the high-energy DC structural component ($X^*$) is preserved in **lossless FP16**, the 4-bit rounding noise is strictly zero-mean high-frequency perturbation, which the diffusion model's iterative denoising process naturally filters out.
+Instead of streaming full `BF16`/`FP16` weights over PCIe every denoising step (which bottlenecks PCIe) or shrinking weights with lossy INT4 (which incurs ~9.6% per-layer relative error):
+1. **VRAM-Resident Phase Anchors ($X^*$):** Shared `BF16`/`FP16` geometric foundation anchors stay pinned in VRAM (~264 MB for Cosmos DiT 4B) and are never transferred over PCIe after load.
+2. **Pinned-RAM Block-32 `INT8` Residuals ($\Delta_i$):** Only zero-centered layer variations are quantized to signed 8-bit (`[-127, 127]`) with Block-32 scaling and stored in a single contiguous page-locked host RAM pool—cutting PCIe transfer volume **in half** while achieving **99.998% single-layer cosine similarity** and **99.988% end-to-end 24-block cosine similarity** (`0.636%` per-layer relative error).
+3. **Optional Lossless `BF16`/`FP16` Streaming Mode:** Supports 100% bit-exact weight streaming through the exact same double-buffered DMA ring buffer.
+4. **Auto-Compiled Multi-Arch CUDA Runtime (`sm_80` / `sm_86` / `sm_89`):** Dynamically discovers PyTorch/CUDA NVRTC, compiles for the active GPU's compute capability, caches PTX on disk (`.acdm_cache/`), and runs either a single-pass NVRTC `dequant_add` + native cuBLAS fast path (reusing a single 32 MB VRAM scratchpad) or a zero-scratchpad `cp.async` fused WMMA kernel with multi-tile autotuning.
 
 ---
 
-## 📊 Empirical Benchmarks
+## 📊 Empirical Benchmarks (`Test_model/anima_turboV11.safetensors`, RTX 4050 Laptop `sm_89`, `BF16`)
 
-### 1. NVIDIA Cosmos DiT 4B (`anima_turboV11`)
-| Metric | Raw Uncompressed (BF16) | Standard INT8 Deltas | **ACDM Block-32 INT4 (Ours)** |
-| :--- | :---: | :---: | :---: |
-| **Model Disk Size** | 3.90 GB (3,988 MB) | 3.07 GB (3,148 MB) | **2.11 GB (2,158 MB)** |
-| **VRAM / Disk Saved** | 0.0 MB | 840 MB (21.1%) | **1,830 MB (45.9% Saved)** |
-| **Cosine Similarity (Core)**| 100.0% | 99.96% | **99.52%** |
-| **Cosine Similarity (Output)**| 100.0% | 100.0% | **99.68%** |
-| **Total Reconstructed Keys** | 685 / 685 | 685 / 685 | **685 / 685 (100% Complete)** |
-| **Zero-Frequency Drift** | None | None | **Zero (Anchor is exact)** |
+### 1. Full 24-Block End-to-End Inference (`M=1024`, All 10 Projections/Block)
+| Execution Mode | Peak VRAM | 24-Block Latency | Speed Retention | End-to-End Cosine Sim |
+| :--- | :---: | :---: | :---: | :---: |
+| **Full-VRAM BF16 (`cuBLAS`)** | 3,629.5 MB | 132.97 ms | 100.0% | 100.000% |
+| **Async RAM-Offload ACDM INT8 (2-Slot Ring)** | **1,474.1 MB (59.4% Saved)** | **182.69 ms** | **72.8%** | **99.9877%** |
 
-### 2. MOSS-Image SFT 5.08B (`moss_image_sft_int8_convrot`)
-| Metric | ConvRot INT8 Source | **ACDM Block-32 INT4 (Ours)** |
-| :--- | :---: | :---: |
-| **Model Disk Size** | 5.04 GB (5,163 MB) | **3.75 GB (3,842 MB)** |
-| **VRAM / Disk Saved** | 0.0 MB | **1,321 MB (1.29 GB Saved)** |
-| **Cosine Similarity (Attention Q)**| 100.0% | **99.59%** |
-| **Cosine Similarity (50.3M FFN Up-Gate)**| 100.0% | **100.32%** |
-| **Total Reconstructed Layers** | 222 / 222 | **222 / 222 (100% Complete)** |
+### 2. Layer-Level Accuracy & Kernel Latency (`M=4096`, `BF16`)
+| Shape | Baseline cuBLAS | Naive Python INT8 | ACDM V3 Fused WMMA | **ACDM V3 Fast (Dequant+cuBLAS)** |
+| :--- | :---: | :---: | :---: | :---: |
+| **`[4096, 2048, 2048]`** (Core Linear) | 1.310 ms | 2.247 ms | 2.865 ms | **1.498 ms (1.50x vs Naive)** |
+| **`[4096, 2048, 6144]`** (Fused QKV) | 3.877 ms | 7.268 ms | 8.279 ms | **4.264 ms (1.70x vs Naive)** |
+| **`[4096, 2048, 8192]`** (MLP Up) | 5.137 ms | 9.662 ms | 10.985 ms | **5.619 ms (1.72x vs Naive)** |
 
----
+- **Single-Layer Mean Cosine Similarity (12 sampled Phase 2/3 layers):** **99.9980%** (`0.636%` mean relative error vs. `9.57%` with legacy INT4).
 
-## 📥 Download Compressed Model (ACDM Checkpoint)
+### 3. Live ComfyUI End-to-End Generation (`Anima Turbo V11`, `768x768`, 12 Steps, `er_sde` / `simple`, CFG `4.0`)
+Tested inside ComfyUI using `qwen_3_06b_base.safetensors` (TE) and `qwen_image_vae.safetensors` (VAE) on an RTX 4050 Laptop GPU (`6.00 GB` VRAM):
 
-> [!IMPORTANT]
-> **Model Weights Download Link:**
-> 
-> 🔗 **[CLICK HERE TO DOWNLOAD ACDM MODEL WEIGHTS (PASTE LINK HERE)](<!-- PASTE_YOUR_MODEL_LINK_HERE -->)**
-> 
-> *(Once downloaded, place `anima_turboV11_int4_compressed.safetensors` inside `ComfyUI/models/diffusion_models/`)*
+| Pipeline Mode | Sampling Time | Speed / Step | PyTorch Peak Alloc | Real `nvidia-smi` Peak (NVML) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Stock ComfyUI `UNETLoader` (`BF16`)** | 12.67 s | 1.06 s/it | 3,779.1 MB | 4,272.7 MB |
+| **`DualStreamDiTLoader` (ACDM V3 `INT8` Async Offload)** | **11.75 s (`1.08x` faster)** | **0.98 s/it** | **1,932.2 MB** | **2,477.0 MB (`42.0%` lower)** |
 
----
-
-## 🖼️ Visual Comparison & Inference Results
-
-Side-by-side test generations using the exact same prompt and initial seed:
-
-| Original Uncompressed (`3.90 GB`) | ACDM INT4 Compressed (`2.11 GB`) |
+| Stock ComfyUI `BF16` (`4,272.7 MB` `nvidia-smi` Peak) | ACDM V3 `INT8` Async Offload (`2,477.0 MB` `nvidia-smi` Peak) |
 | :---: | :---: |
-| <img src="Test_Anima/Anima_OG_Uncompressed_.png" width="400" /> | <img src="Test_Anima/Anima_int4_compressed_.png" width="400" /> |
-| *Original baseline generation* | *ACDM INT4: Sharp lines, zero color banding, zero face distortion* |
-
-### Notes on Generation Dynamics:
-* **Visual Fidelity:** Notice the sunset lighting, sky gradients, hair strands, and lighting reflections in the ACDM generation. Unlike raw INT4 which causes muddy color banding and facial melting, ACDM preserves clean gradients and razor-sharp line art.
-* **Trajectory Divergence:** Due to the Butterfly Effect in numerical ODE/SDE integration across 20-30 sampling steps, a 2% weight variation causes the trajectory to settle into a neighboring local attractor on the prompt manifold (e.g. collared shirt + jacket vs. casual top).
+| <img src="assets/comfy_baseline_bf16.png" width="384" /> | <img src="assets/comfy_acdm_v3_int8_offload.png" width="384" /> |
+| *Stock BF16 baseline (`12.67 s`)* | *ACDM V3 Offload (`11.75 s`, razor-sharp, zero banding)* |
 
 ---
 
-## 🚀 ComfyUI Custom Node Integration
+## 🛠️ Repository Architecture
 
-A complete, working ComfyUI custom node package is included in [`ComfyUI_DualStreamCompression/`](./ComfyUI_DualStreamCompression).
-
-### Installation:
-1. Copy the `ComfyUI_DualStreamCompression` folder into your `ComfyUI/custom_nodes/` directory:
-   ```bash
-   cp -r ComfyUI_DualStreamCompression /path/to/ComfyUI/custom_nodes/
-   ```
-2. Place the compressed checkpoint (`anima_turboV11_int4_compressed.safetensors`) into:
-   ```bash
-   ComfyUI/models/diffusion_models/
-   ```
-3. In ComfyUI, add the node:
-   **`Load Compressed DiT (Dual-Stream) 🚀`**
-4. Connect the **`MODEL`** output wire directly to your standard **`KSampler`**.
+* [`acdm_packer.py`](./acdm_packer.py): High-accuracy Block-32 `INT8` packer (`pack_acdm_int8_weights`) and direct base-model decomposer (`decompose_safetensors_for_offload`) with automatic consecutive-cosine-similarity phase detection.
+* [`acdm_kernels.py`](./acdm_kernels.py): Auto-compiled NVRTC CUDA runtime for Ampere (`sm_80`/`sm_86`) & Ada (`sm_89`) with persistent PTX disk cache, multi-tile (`64x64`, `128x64`, `64x128`, `128x128`) `cp.async` fused WMMA kernel, autotuner, and single-pass `dequant_add` + cuBLAS fast path (`acdm::dual_stream_int8_linear`).
+* [`acdm_offload.py`](./acdm_offload.py): Asynchronous RAM-to-VRAM engine (`AsyncBlockPrefetcher`) packing per-block payloads into a single contiguous page-locked host pool (`cudaHostAlloc`) and streaming over a dedicated CUDA copy stream into a 2–3 slot VRAM ring buffer.
+* [`acdm_layers.py`](./acdm_layers.py): `ACDMLinear`, `ACDMOffloadedLinear`, `ACDMFusedQKVLinear`, `ACDMFusedGateUpLinear`, `attach_offload_hooks`, and `ACDMGraphRunner`.
+* [`ComfyUI_DualStreamCompression/`](./ComfyUI_DualStreamCompression): ComfyUI custom node (`Load High-Accuracy DiT (ACDM Offload) 🚀`) loading standard `.safetensors` models directly into the async offload engine.
+* [`tests/test_acdm_kernels.py`](./tests/test_acdm_kernels.py) & [`tests/test_offload_pipeline.py`](./tests/test_offload_pipeline.py): Automated kernel, autotuner, CUDA Graph, and multi-step async offload verification suites.
+* [`tools/test_cuda_inference.py`](./tools/test_cuda_inference.py) & [`benchmark_v3_offload.py`](./benchmark_v3_offload.py): Real-model Cosmos DiT (`Test_model/anima_turboV11.safetensors`) validation and micro-benchmark suites.
 
 ---
 
-## 🛠️ Repository Contents
+## 🚀 Running Tests & Benchmarks
 
-* `ComfyUI_DualStreamCompression/`: The ready-to-use ComfyUI custom node package.
-* `compress_full_model_int4.py`: The production compression engine for converting models into ACDM format.
-* `verify_int4_reconstruction.py`: Rigorous verification script validating all 685 tensors and cosine similarity.
-* `test_cuda_inference.py`: PyTorch script verifying GPU CUDA execution.
-* `detect_layer_phases.py`: Automated change-point detection algorithm identifying natural depth regimes.
-* `upload_to_huggingface.py`: One-click utility script to stage and publish the ACDM model to Hugging Face Hub.
+```powershell
+# 1. Multi-arch CUDA kernel & autotuner unit tests
+.\.venv\Scripts\python.exe tests/test_acdm_kernels.py
 
----
+# 2. Async RAM-to-VRAM ring-buffer offload tests (INT8 & Lossless BF16)
+.\.venv\Scripts\python.exe tests/test_offload_pipeline.py
 
-## 📋 Road Map & Future To-Dos
+# 3. Kernel micro-benchmarks
+.\.venv\Scripts\python.exe benchmark_v3_offload.py
 
-- [ ] 🔴 **[HIGH PRIORITY] Universal ACDM ComfyUI Node Pack:**  
-  Develop a fully interactive ComfyUI node pack capable of taking **ANY arbitrary diffusion model** (Flux.1, SD3, Wan2.1, SDXL) directly within the ComfyUI canvas and automatically converting it into an optimized ACDM `.safetensors` file.  
-  *(Current Status: Concept Stage — Nowhere near started or completed; will require significant algorithmic automation and research).*
-- [ ] **On-the-Fly Fused Triton / CUDA Dequantization Kernel:**  
-  Write a custom GPU kernel that pins the shared FP16 anchor in L2 Cache / SRAM and streams INT4 deltas directly to Tensor Cores, eliminating any RAM reconstruction overhead.
-- [ ] **Scaling to 12B–14B Architectures:**  
-  Apply ACDM to massive models (Flux.1 12B and Wan2.1 14B Video) to allow them to fit entirely inside consumer 12GB–16GB VRAM GPUs without PCIe CPU offloading.
-- [ ] **Automated Quality Benchmark Suite:**  
-  Run standardized ImageReward, PickScore, and CLIP aesthetic evals across 1,000 prompts comparing ACDM against standard GGUF Q4 and uncompressed FP16.
+# 4. Real-model 24-block offloaded inference benchmark (anima_turboV11.safetensors)
+.\.venv\Scripts\python.exe tools/test_cuda_inference.py
+```
 
 ---
 

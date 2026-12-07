@@ -11,6 +11,7 @@ Compares:
   2. DualStreamDiTLoader (ACDM V3 Native GGUF CUDA Kernels + Async RAM-to-VRAM Ring Offload)
 """
 
+import argparse
 import gc
 import importlib
 import os
@@ -85,6 +86,24 @@ def _save_comfy_image(img_tensor: torch.Tensor, out_path: str):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--prompt",
+        type=str,
+        default=(
+            "a male contemporary dancer focused on dancing, Contrapposto pose, body contorted, "
+            "wide angle, one hand outstretched mid-dance towards the camera, his face turned away "
+            "from the camera, high contrast"
+        ),
+    )
+    parser.add_argument("--seed", type=int, default=116520214979225)
+    parser.add_argument("--tag", type=str, default="")
+    args = parser.parse_args()
+
+    sfx = f"_{args.tag}" if args.tag else ""
+    out_a = f"Test_outputs/krea2_comfyui_gguf{sfx or '_baseline'}.png"
+    out_b = f"Test_outputs/krea2_acdm_v3{sfx or '_offload'}.png"
+
     print("=" * 84)
     print("COMFYUI END-TO-END GGUF BENCHMARK: Krea-2-Turbo Q5_K_M (8.26 GB on 6 GB VRAM)")
     print("=" * 84)
@@ -94,15 +113,11 @@ def main():
     print(f"VAE:  {os.path.basename(VAE_PATH)}")
     print("=" * 84 + "\n")
 
-    prompt_pos = (
-        "a male contemporary dancer focused on dancing, Contrapposto pose, body contorted, "
-        "wide angle, one hand outstretched mid-dance towards the camera, his face turned away "
-        "from the camera, high contrast"
-    )
+    prompt_pos = args.prompt
     width, height = 768, 768
     steps = 8
     cfg = 1.0
-    seed = 116520214979225
+    seed = args.seed
     sampler_name = "er_sde"
     scheduler = "simple"
 
@@ -159,7 +174,7 @@ def main():
     torch.cuda.empty_cache()
 
     (img_a,) = vae_dec.decode(vae, lat_a)
-    arr_a = _save_comfy_image(img_a, "Test_outputs/krea2_comfyui_gguf_baseline.png")
+    arr_a = _save_comfy_image(img_a, out_a)
     print(f"    Load: {load_a_s:.2f}s | Sample ({steps} steps): {samp_a_s:.2f}s ({samp_a_s/steps:.2f}s/it) | "
           f"Alloc: {peak_vram_a:.1f} MB | nvidia-smi Peak: {peak_nvml_a:.1f} MB\n", flush=True)
 
@@ -201,7 +216,7 @@ def main():
     torch.cuda.empty_cache()
 
     (img_b,) = vae_dec.decode(vae, lat_b)
-    arr_b = _save_comfy_image(img_b, "Test_outputs/krea2_acdm_v3_offload.png")
+    arr_b = _save_comfy_image(img_b, out_b)
     print(f"    Load: {load_b_s:.2f}s | Sample ({steps} steps): {samp_b_s:.2f}s ({samp_b_s/steps:.2f}s/it) | "
           f"Alloc: {peak_vram_b:.1f} MB | nvidia-smi Peak: {peak_nvml_b:.1f} MB\n", flush=True)
 

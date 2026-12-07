@@ -22,7 +22,10 @@ try:
     from acdm_offload import AsyncBlockPrefetcher
     from acdm_layers import ACDMLinear, attach_offload_hooks, attach_resident_gguf_layers
 except ImportError:
-    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+    _here = os.path.dirname(os.path.realpath(__file__))
+    for _cand in (_here, os.path.abspath(os.path.join(_here, ".."))):
+        if _cand not in sys.path:
+            sys.path.insert(0, _cand)
     from acdm_packer import (
         OffloadModelBundle,
         decompose_safetensors_for_offload,

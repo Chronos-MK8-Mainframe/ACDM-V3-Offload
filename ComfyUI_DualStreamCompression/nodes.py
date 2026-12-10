@@ -14,11 +14,13 @@ from safetensors import safe_open
 
 try:
     from acdm_packer import (
+        BLOCK_KEY_PATTERN,
         OffloadModelBundle,
         decompose_safetensors_for_offload,
         decompose_gguf_for_offload,
         unpack_acdm_int8_reference,
     )
+    from acdm_kernels import set_kernel_profile
     from acdm_offload import AsyncBlockPrefetcher
     from acdm_layers import ACDMLinear, attach_offload_hooks, attach_resident_gguf_layers
 except ImportError:
@@ -27,11 +29,13 @@ except ImportError:
         if _cand not in sys.path:
             sys.path.insert(0, _cand)
     from acdm_packer import (
+        BLOCK_KEY_PATTERN,
         OffloadModelBundle,
         decompose_safetensors_for_offload,
         decompose_gguf_for_offload,
         unpack_acdm_int8_reference,
     )
+    from acdm_kernels import set_kernel_profile
     from acdm_offload import AsyncBlockPrefetcher
     from acdm_layers import ACDMLinear, attach_offload_hooks, attach_resident_gguf_layers
 
@@ -127,6 +131,28 @@ def _materialize_non_persistent_meta_buffers(root_module: torch.nn.Module, devic
                 mod.register_buffer(buf_name, val, persistent=False)
 
 
+def _detect_video_model(model_path: str) -> bool:
+    """Detects high-block-count Video DiTs (HunyuanVideo 60 blocks, Wan 40 blocks, etc.) from header metadata."""
+    try:
+        if model_path.lower().endswith(".gguf"):
+            import gguf
+            names = [t.name for t in gguf.GGUFReader(model_path).tensors]
+        else:
+            with safe_open(model_path, framework="pt", device="cpu") as f:
+                names = list(f.keys())
+        block_ids = set()
+        for k in names:
+            m = BLOCK_KEY_PATTERN.match(k)
+            if m:
+                block_ids.add((m.group(1), int(m.group(2))))
+        has_dual_stream = any("double_blocks" in r for r, _ in block_ids) and any(
+            "single_blocks" in r for r, _ in block_ids
+        )
+        return has_dual_stream or len(block_ids) >= 36
+    except Exception:
+        return False
+
+
 class DualStreamDiTLoader:
     """
     ComfyUI Custom Node: DualStreamDiTLoader (V3 Offloaded Inference)
@@ -162,6 +188,7 @@ class DualStreamDiTLoader:
             "optional": {
                 "prefetch_slots": ("INT", {"default": 2, "min": 2, "max": 4, "step": 1}),
                 "keep_phase1_resident": ("BOOLEAN", {"default": True}),
+                "profile": (["auto", "video_balanced", "video_min_vram", "image"], {"default": "auto"}),
             },
         }
 
@@ -193,22 +220,45 @@ class DualStreamDiTLoader:
         precision: str = "bf16",
         prefetch_slots: int = 2,
         keep_phase1_resident: bool = True,
+        profile: str = "auto",
     ):
         model_path = self._resolve_model_path(model_name)
         target_dtype = torch.bfloat16 if precision == "bf16" else torch.float16
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         is_gguf = model_path.lower().endswith(".gguf")
 
+        if profile == "auto":
+            eff_profile = "video_min_vram" if _detect_video_model(model_path) else "image"
+        else:
+            eff_profile = profile
+
+        is_video = eff_profile.startswith("video")
+        set_kernel_profile("video" if is_video else "image")
+
+        eff_slots = prefetch_slots
+        if eff_profile == "video_balanced" and prefetch_slots == 2:
+            eff_slots = 3
+
+        static_pin_mb = 0.0
+        if eff_profile == "video_balanced" and device.type == "cuda":
+            vram_mb = torch.cuda.get_device_properties(device.index or 0).total_memory / (1024**2)
+            # Keep >= 4.5 GB headroom for 3D attention + tiled VAE + staging ring
+            static_pin_mb = float(min(1200.0, max(0.0, vram_mb - 4500.0)))
+
         if is_gguf:
-            print(f"[DualStreamCompression V3] Loading GGUF {model_path} into native async offload (precision={precision})...")
+            print(
+                f"[DualStreamCompression V3] Loading GGUF {model_path} "
+                f"(precision={precision}, profile={eff_profile}, slots={eff_slots}, static_pin={static_pin_mb:.0f} MB)..."
+            )
             bundle = decompose_gguf_for_offload(
                 model_path=model_path,
                 device=device,
                 dtype=target_dtype,
-                keep_phase1_resident=False if os.path.getsize(model_path) > 5 * 1024**3 else keep_phase1_resident,
+                keep_phase1_resident=(False if os.path.getsize(model_path) > 5 * 1024**3 else keep_phase1_resident),
+                static_pin_budget_mb=static_pin_mb,
             )
         else:
-            print(f"[DualStreamCompression V3] Decomposing {model_path} (mode={mode}, precision={precision})...")
+            print(f"[DualStreamCompression V3] Decomposing {model_path} (mode={mode}, precision={precision}, profile={eff_profile})...")
             bundle = decompose_safetensors_for_offload(
                 model_path=model_path,
                 device=device,
@@ -218,12 +268,12 @@ class DualStreamDiTLoader:
                 keep_phase1_resident=keep_phase1_resident,
             )
 
-        prefetcher = AsyncBlockPrefetcher(bundle, device=device, num_slots=prefetch_slots)
+        prefetcher = AsyncBlockPrefetcher(bundle, device=device, num_slots=eff_slots)
         mem = prefetcher.report_memory_mb()
         print(
             f"[DualStreamCompression V3] Anchors VRAM: {mem['anchors_vram_mb']:.1f} MB | "
             f"Resident VRAM: {bundle.stats['resident_vram_mb']:.1f} MB | "
-            f"Staging Ring ({prefetch_slots} slots): {mem['staging_ring_vram_mb']:.1f} MB | "
+            f"Staging Ring ({eff_slots} slots): {mem['staging_ring_vram_mb']:.1f} MB | "
             f"Pinned RAM: {mem['pinned_ram_mb']:.1f} MB"
         )
 
@@ -266,15 +316,46 @@ class DualStreamDiTLoader:
             model_config.set_inference_dtype(target_dtype, None, device=device)
             model = model_config.get_model(meta_sd, "", device="meta")
 
-            # Assign resident tensors onto device without intermediate CPU duplication
+            # Assign resident tensors onto device using ComfyUI's state_dict key remapping
+            _dummy_meta = torch.empty((1,), device="meta")
+
+            def _map_comfy_weight_key(orig_w_key: str) -> str:
+                rk = orig_w_key[len(diff_prefix):] if (diff_prefix and orig_w_key.startswith(diff_prefix)) else orig_w_key
+                mapped = model_config.process_unet_state_dict({rk: _dummy_meta})
+                return next(iter(mapped.keys())) if mapped else rk
+
             res_sd = {}
             for k, t in bundle.resident_tensors.items():
                 rk = k[len(diff_prefix):] if (diff_prefix and k.startswith(diff_prefix)) else k
                 res_sd[rk] = t
+            res_sd = model_config.process_unet_state_dict(res_sd)
             model.diffusion_model.load_state_dict(res_sd, strict=False, assign=True)
             _materialize_non_persistent_meta_buffers(model.diffusion_model, device)
+
             if bundle.resident_quant_layers:
+                remapped_rql = {}
+                for pfx, val in bundle.resident_quant_layers.items():
+                    mapped_pfx = _map_comfy_weight_key(f"{pfx}.weight")[:-7]
+                    remapped_rql[mapped_pfx] = val
+                bundle.resident_quant_layers = remapped_rql
                 attach_resident_gguf_layers(model.diffusion_model, bundle)
+
+            for bid, b_pfx in list(prefetcher.block_prefix_map.items()):
+                stripped_bpfx = b_pfx[len(diff_prefix):] if (diff_prefix and b_pfx.startswith(diff_prefix)) else b_pfx
+                prefetcher.block_prefix_map[bid] = stripped_bpfx
+                specs_d = prefetcher.block_specs[bid]
+                for sfx in list(specs_d.keys()):
+                    mapped_pfx = _map_comfy_weight_key(f"{b_pfx}.{sfx}.weight")[:-7]
+                    new_sfx = mapped_pfx[len(stripped_bpfx) + 1 :] if mapped_pfx.startswith(stripped_bpfx + ".") else sfx
+                    if new_sfx != sfx:
+                        specs_d[new_sfx] = specs_d.pop(sfx)
+                        if bid in prefetcher.host_blocks and sfx in prefetcher.host_blocks[bid].layout:
+                            hb_lay = prefetcher.host_blocks[bid].layout
+                            hb_lay[new_sfx] = hb_lay.pop(sfx)
+                        if bid in prefetcher.vram_resident_specs and sfx in prefetcher.vram_resident_specs[bid]:
+                            vr_d = prefetcher.vram_resident_specs[bid]
+                            vr_d[new_sfx] = vr_d.pop(sfx)
+
             hooks = attach_offload_hooks(model.diffusion_model, prefetcher)
             model_patcher = comfy.model_patcher.ModelPatcher(
                 model, load_device=device, offload_device=torch.device("cpu")

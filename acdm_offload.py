@@ -296,7 +296,7 @@ class AsyncBlockPrefetcher:
         self.prefetch_initial()
 
     def release_vram(self) -> None:
-        """Frees GPU staging slots and anchors when evicted by ComfyUI memory manager."""
+        """Frees GPU staging slots, anchors, and dequant scratchpads when evicted by ComfyUI."""
         if self.is_vram_resident:
             return
         self.staging_slots = []
@@ -304,6 +304,11 @@ class AsyncBlockPrefetcher:
             self.anchors[k] = self.anchors[k].cpu()
         self._slot_owner = {s: None for s in range(self.num_slots)}
         self._prefetched_blocks.clear()
+        try:
+            from acdm_kernels import release_scratchpad_cache
+            release_scratchpad_cache()
+        except Exception:
+            pass
 
     def ensure_vram(self) -> None:
         """Restores GPU staging slots and anchors onto self.device before sampling."""

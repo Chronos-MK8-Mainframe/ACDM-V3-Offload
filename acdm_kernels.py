@@ -36,8 +36,41 @@ _GGUF_KERNELS: Dict[str, Dict[str, ctypes.c_void_p]] = {}
 _SCRATCHPAD_CACHE: Dict[Tuple[int, torch.dtype], torch.Tensor] = {}
 _AUTOTUNE_CACHE: Dict[str, Tuple[int, int, int]] = {}
 _AUTOTUNE_LOADED = False
+_KERNEL_PROFILE = "auto"  # "auto" | "image" | "video"
 _NVCUDA = None
 _NVRTC = None
+
+
+def set_kernel_profile(profile: str) -> str:
+    """
+    Selects execution & memory-headroom profile for CUDA kernels:
+      - 'auto':  Adaptive per-shape defaults (balances image & video workloads)
+      - 'image': Larger 256 MB scratchpad cap for giant single projections (tproj.1)
+      - 'video': 128 MB capped scratchpad for extra 3D attention headroom, TF32 enabled,
+                 and L2-swizzled 128x128 GROUP_M=16 heuristics for high token counts (M>=4096).
+    """
+    global _KERNEL_PROFILE
+    norm = profile.lower()
+    if norm not in ("auto", "image", "video"):
+        raise ValueError(f"Unsupported kernel profile '{profile}', expected 'auto', 'image', or 'video'.")
+    _KERNEL_PROFILE = norm
+    if norm == "video":
+        if torch.cuda.is_available():
+            torch.backends.cuda.matmul.allow_tf32 = True
+        # Trim any oversized scratchpad (>64M elems) to keep 3D attention VRAM free
+        for k in list(_SCRATCHPAD_CACHE.keys()):
+            if _SCRATCHPAD_CACHE[k].numel() > 64 * 1024 * 1024:
+                del _SCRATCHPAD_CACHE[k]
+    return _KERNEL_PROFILE
+
+
+def get_kernel_profile() -> str:
+    return _KERNEL_PROFILE
+
+
+def release_scratchpad_cache() -> None:
+    """Frees cached scratchpad tensors (e.g. before 3D Video VAE decoding)."""
+    _SCRATCHPAD_CACHE.clear()
 
 
 CUDA_SRC = r'''
@@ -717,6 +750,35 @@ __device__ void gguf_dequant_q6_k_impl(const unsigned char* __restrict__ qdata, 
     W_out[idx] = from_float<T>(sc * static_cast<float>(q));
 }
 
+template <typename T>
+__device__ void gguf_dequant_q3_k_impl(const unsigned char* __restrict__ qdata, T* __restrict__ W_out, int total) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int b = idx >> 8;
+    int rem = idx & 255;
+    const unsigned char* blk = qdata + static_cast<size_t>(b) * 110;
+    const unsigned char* hmask = blk;
+    const unsigned char* qs = blk + 32;
+    const unsigned char* scales = blk + 96;
+    float d = load_f16_unaligned(blk + 108);
+
+    int half_idx = rem >> 7;
+    int r128 = rem & 127;
+    int quad = r128 >> 5;
+    int l = r128 & 31;
+
+    unsigned char qs_byte = qs[half_idx * 32 + l];
+    int ql_2 = (qs_byte >> (quad * 2)) & 3;
+    int qh_miss = ((hmask[l] >> (rem >> 5)) & 1) ^ 1;
+    int q = ql_2 - (qh_miss << 2);
+
+    int sb = rem >> 4;
+    int lo = (sb < 8) ? (scales[sb] & 0x0F) : ((scales[sb - 8] >> 4) & 0x0F);
+    int hi = (scales[8 + (sb & 3)] >> ((sb >> 2) * 2)) & 0x03;
+    int sc = (lo | (hi << 4)) - 32;
+    W_out[idx] = from_float<T>(d * static_cast<float>(sc) * static_cast<float>(q));
+}
+
 #define DECLARE_GGUF_DEQUANT(NAME, IMPL, T) \
 extern "C" __global__ void NAME(const unsigned char* __restrict__ qdata, T* __restrict__ W_out, int total) { \
     IMPL<T>(qdata, W_out, total); \
@@ -728,6 +790,8 @@ DECLARE_GGUF_DEQUANT(gguf_dequant_q4_0_fp16, gguf_dequant_q4_0_impl, half)
 DECLARE_GGUF_DEQUANT(gguf_dequant_q4_0_bf16, gguf_dequant_q4_0_impl, __nv_bfloat16)
 DECLARE_GGUF_DEQUANT(gguf_dequant_q5_0_fp16, gguf_dequant_q5_0_impl, half)
 DECLARE_GGUF_DEQUANT(gguf_dequant_q5_0_bf16, gguf_dequant_q5_0_impl, __nv_bfloat16)
+DECLARE_GGUF_DEQUANT(gguf_dequant_q3_k_fp16, gguf_dequant_q3_k_impl, half)
+DECLARE_GGUF_DEQUANT(gguf_dequant_q3_k_bf16, gguf_dequant_q3_k_impl, __nv_bfloat16)
 DECLARE_GGUF_DEQUANT(gguf_dequant_q4_k_fp16, gguf_dequant_q4_k_impl, half)
 DECLARE_GGUF_DEQUANT(gguf_dequant_q4_k_bf16, gguf_dequant_q4_k_impl, __nv_bfloat16)
 DECLARE_GGUF_DEQUANT(gguf_dequant_q5_k_fp16, gguf_dequant_q5_k_impl, half)
@@ -925,7 +989,7 @@ def _ensure_module_loaded(device_idx: int) -> Dict[str, Tuple[ctypes.c_void_p, i
         dq_dict[dtype_str] = dq_func
 
     gguf_dict: Dict[str, ctypes.c_void_p] = {}
-    for qname in ("q8_0", "q4_0", "q5_0", "q4_k", "q5_k", "q6_k"):
+    for qname in ("q8_0", "q4_0", "q5_0", "q3_k", "q4_k", "q5_k", "q6_k"):
         for dtype_str in ("fp16", "bf16"):
             fn_name = f"gguf_dequant_{qname}_{dtype_str}"
             fn_ptr = ctypes.c_void_p()
@@ -1022,7 +1086,10 @@ def _heuristic_tile_and_group(device_idx: int, M: int, N: int, K: int, k_dict: d
         score = compute_density * wave_eff / pad_waste
         if score > best_score:
             best_score = score
-            best_cfg = (bm, bn, 8 if l2_mb >= 12.0 else 4)
+            if _KERNEL_PROFILE == "video" and M >= 4096 and l2_mb >= 12.0:
+                best_cfg = (bm, bn, 16)
+            else:
+                best_cfg = (bm, bn, 8 if l2_mb >= 12.0 else 4)
 
     return best_cfg
 
@@ -1322,6 +1389,7 @@ GGUF_QTYPE_ID_TO_NAME = {
     2: "q4_0",
     6: "q5_0",
     8: "q8_0",
+    11: "q3_k",
     12: "q4_k",
     13: "q5_k",
     14: "q6_k",
@@ -1353,9 +1421,10 @@ def gguf_dequant_to_buffer(
     fn_ptr = _GGUF_KERNELS[cache_key][fn_key]
 
     total = out_features * in_features
+    max_scratch = 64 * 1024 * 1024 if _KERNEL_PROFILE == "video" else 128 * 1024 * 1024
     if out_buf is None:
-        # Cap persistent scratchpad at 128M elems (~256 MB); larger one-off layers (e.g. tproj.1) use transient buf
-        if total <= 128 * 1024 * 1024:
+        # Video profile caps persistent scratchpad at 64M elems (128 MB) to leave extra headroom for 3D attention
+        if total <= max_scratch:
             scratch = _get_scratchpad(qdata.device, dtype, total)
             w_nk = scratch[:total].view(out_features, in_features)
         else:

@@ -439,6 +439,7 @@ def decompose_gguf_for_offload(
     device: str | torch.device = "cuda",
     dtype: torch.dtype = torch.bfloat16,
     keep_phase1_resident: bool = False,
+    static_pin_budget_mb: float = 0.0,
 ) -> OffloadModelBundle:
     """
     Loads a quantized GGUF diffusion model (e.g. Q5_K_M, Q4_K_M, Q6_K, Q8_0) directly into
@@ -459,6 +460,7 @@ def decompose_gguf_for_offload(
         gguf.GGMLQuantizationType.Q4_0,
         gguf.GGMLQuantizationType.Q5_0,
         gguf.GGMLQuantizationType.Q8_0,
+        gguf.GGMLQuantizationType.Q3_K,
         gguf.GGMLQuantizationType.Q4_K,
         gguf.GGMLQuantizationType.Q5_K,
         gguf.GGMLQuantizationType.Q6_K,
@@ -501,14 +503,39 @@ def decompose_gguf_for_offload(
     resident_tensors: Dict[str, torch.Tensor] = {}
     consumed_keys = set()
 
+    # Pre-plan which initial blocks stay statically pinned on GPU (hybrid video/fast mode)
+    total_blocks_avail = sum(len(families[r]) for r in offload_families)
+    pinned_block_keys = set()
+    pinned_budget_bytes = int(max(0.0, static_pin_budget_mb) * (1024**2))
+    pinned_acc_bytes = 0
+
+    for root in offload_families:
+        sorted_bids = sorted(families[root].keys())
+        p1_count = 2 if (keep_phase1_resident and len(sorted_bids) >= 8) else 0
+        for idx, b_id in enumerate(sorted_bids):
+            if idx < p1_count:
+                pinned_block_keys.add((root, b_id))
+                pinned_acc_bytes += sum(tensor_map[wk].data.nbytes for wk in families[root][b_id].values())
+
+    if pinned_budget_bytes > 0 and total_blocks_avail >= 8:
+        max_pin_blocks = total_blocks_avail - 4  # Always leave >=4 blocks streaming
+        for root in offload_families:
+            for b_id in sorted(families[root].keys()):
+                if (root, b_id) in pinned_block_keys:
+                    continue
+                if len(pinned_block_keys) >= max_pin_blocks:
+                    break
+                blk_bytes = sum(tensor_map[wk].data.nbytes for wk in families[root][b_id].values())
+                if pinned_acc_bytes + blk_bytes <= pinned_budget_bytes:
+                    pinned_block_keys.add((root, b_id))
+                    pinned_acc_bytes += blk_bytes
+
     seq_id = 0
     for root in offload_families:
         bmap = families[root]
         sorted_bids = sorted(bmap.keys())
-        # Optionally keep first 2 blocks of each large family resident
-        p1_count = 2 if (keep_phase1_resident and len(sorted_bids) >= 8) else 0
-        for idx, b_id in enumerate(sorted_bids):
-            if idx < p1_count:
+        for b_id in sorted_bids:
+            if (root, b_id) in pinned_block_keys:
                 continue
             cur_id = seq_id
             seq_id += 1

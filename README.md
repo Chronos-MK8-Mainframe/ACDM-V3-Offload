@@ -34,9 +34,20 @@ Running a **13-billion-parameter, 60-block Video DiT** on **`6.00 GB` VRAM** usi
 | **`DualStreamDiTLoader` (`video_min_vram`, Default Auto)** | **24.40 s (`1.85x` faster)** | **4.88 s/it** | **2,645.5 MB (`-34.5%`)** | **3,387.6 MB (`-31.4%`)** | **100.00% (`44.04 dB` PSNR)** |
 | **`DualStreamDiTLoader` (`video_balanced`, `1200 MB` Pin)** | **22.95 s (`1.96x` faster)** | **4.59 s/it** | 4,010.3 MB | 4,779.6 MB | **100.00% (`44.04 dB` PSNR)** |
 
+#### Full 5-Second Clip (`512x288`, 81 Frames @ 16 FPS, 5 Steps, Exported H.264 `.mp4`)
+| Pipeline Mode | Sampling Time | Speed / Step | PyTorch Alloc | `nvidia-smi` Peak | Video Clip Parity |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Stock `ComfyUI-GGUF`** | 88.21 s | 17.64 s/it | 3,579.2 MB | 5,005.6 MB | Reference |
+| **`DualStreamDiTLoader` (`video_min_vram`, `slots=3`)** | **63.03 s (`1.40x` faster)** | **12.61 s/it** | **3,403.6 MB** | **4,687.6 MB (`-318 MB`)** | **99.975% (`36.71 dB` PSNR)** |
+
 <p align="center">
   <img src="assets/hunyuan_frame_comparison.png" width="768" /><br/>
   <em>HunyuanVideo 13B 17-frame midpoint frame: visually identical (`MAE 0.0023`, `44.04 dB` PSNR) while cutting VRAM by 31.4% (`3.39 GB`) and running `1.85x–1.96x` faster than Stock `ComfyUI-GGUF`.</em>
+</p>
+
+<p align="center">
+  <img src="assets/hunyuan_frame_comparison_5s.png" width="768" /><br/>
+  <em>5.06-second (`81` frames @ 16 FPS) start / middle / end frames comparing Stock `ComfyUI-GGUF` (`88.21 s`) vs ACDM V3 (`63.03 s`, `1.40x` faster, `99.975%` cosine similarity).</em>
 </p>
 
 ### 2. Live ComfyUI GGUF Generation (`Krea-2-Turbo Q5_K_M`, `8.26 GB`, `768x768`, 8 Steps, `er_sde` / `simple`, CFG `1.0`)

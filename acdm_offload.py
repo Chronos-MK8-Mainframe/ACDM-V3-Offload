@@ -84,13 +84,20 @@ class AsyncBlockPrefetcher:
             self._prefetched_blocks = set()
             return
 
-        # Determine safe OS pin_memory budget so WDDM/16GB systems never hit cudaHostAlloc OOM
-        pin_budget_bytes = 4 * 1024**3
+        # Determine safe OS pin_memory budget without exhausting Windows WDDM commit pool
+        pin_budget_bytes = 3 * 1024**3
         try:
             import psutil
             vm = psutil.virtual_memory()
-            # Keep at least 5.5 GB unpinned for OS, TE/VAE, and ComfyUI overhead
-            pin_budget_bytes = max(512 * 1024**2, min(int(vm.available * 0.55), int(vm.total * 0.45)))
+            bundle_host_bytes = 0
+            for specs in bundle.block_layers.values():
+                for spec in specs.values():
+                    for ten in (spec.delta_int8_cpu, spec.delta_scales_cpu, spec.weight_kn_cpu, spec.qdata_cpu, spec.bias_cpu):
+                        if ten is not None:
+                            bundle_host_bytes += ten.numel() * ten.element_size()
+            effective_avail = vm.available + bundle_host_bytes
+            # Cap cudaHostAlloc at <= 25% of total RAM (~3.9 GB on 16 GB systems) to keep WDDM CUDA allocs safe
+            pin_budget_bytes = max(512 * 1024**2, min(int(effective_avail * 0.45), int(vm.total * 0.25)))
         except Exception:
             pass
 

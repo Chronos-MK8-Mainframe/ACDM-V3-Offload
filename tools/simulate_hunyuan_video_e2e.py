@@ -94,7 +94,15 @@ def _run_with_nvml_peak(fn):
     return res, peak[0]
 
 
-def _save_video_outputs(img_tensor: torch.Tensor, webp_path: str, mid_png_path: str) -> np.ndarray:
+def _save_video_outputs(
+    img_tensor: torch.Tensor,
+    webp_path: str,
+    mp4_path: str,
+    mid_png_path: str,
+    fps: int = 16,
+) -> np.ndarray:
+    import av
+
     os.makedirs(os.path.dirname(webp_path), exist_ok=True)
     arr = (img_tensor.detach().cpu().float().clamp(0, 1).numpy() * 255.0).round().astype(np.uint8)
     frames = [Image.fromarray(arr[i]) for i in range(arr.shape[0])]
@@ -102,11 +110,25 @@ def _save_video_outputs(img_tensor: torch.Tensor, webp_path: str, mid_png_path: 
         webp_path,
         save_all=True,
         append_images=frames[1:],
-        duration=67,
+        duration=max(16, int(round(1000.0 / fps))),
         loop=0,
         lossless=False,
         quality=90,
     )
+    container = av.open(mp4_path, mode="w")
+    stream = container.add_stream("h264", rate=fps)
+    stream.width = arr.shape[2]
+    stream.height = arr.shape[1]
+    stream.pix_fmt = "yuv420p"
+    stream.options = {"crf": "18", "preset": "fast"}
+    for i in range(arr.shape[0]):
+        vf = av.VideoFrame.from_ndarray(arr[i], format="rgb24")
+        for pkt in stream.encode(vf):
+            container.mux(pkt)
+    for pkt in stream.encode():
+        container.mux(pkt)
+    container.close()
+
     mid_idx = arr.shape[0] // 2
     frames[mid_idx].save(mid_png_path)
     return arr
@@ -128,9 +150,13 @@ def main():
     parser.add_argument("--height", type=int, default=384)
     parser.add_argument("--length", type=int, default=17)
     parser.add_argument("--steps", type=int, default=5)
-    parser.add_argument("--profile", type=str, default="video_balanced", choices=["video_balanced", "video_min_vram"])
+    parser.add_argument("--fps", type=int, default=16)
+    parser.add_argument("--slots", type=int, default=0, help="Override prefetch_slots (0=profile default)")
+    parser.add_argument("--tag", type=str, default="")
+    parser.add_argument("--profile", type=str, default="video_min_vram", choices=["video_balanced", "video_min_vram"])
     parser.add_argument("--seed", type=int, default=424242)
     args = parser.parse_args()
+    sfx = f"_{args.tag}" if args.tag else ""
 
     for p in (COMFY_ROOT, DIT_PATH, LLAVA_PATH, CLIP_L_PATH, VAE_PATH):
         if not os.path.exists(p):
@@ -148,7 +174,7 @@ def main():
     print(f"DiT:      {os.path.basename(DIT_PATH)} ({os.path.getsize(DIT_PATH)/1024**3:.2f} GB)")
     print(f"TE:       {os.path.basename(LLAVA_PATH)} + {os.path.basename(CLIP_L_PATH)}")
     print(f"VAE:      {os.path.basename(VAE_PATH)} (tiled 3D decode)")
-    print(f"Video:    {args.width}x{args.height}, {args.length} frames, {args.steps} steps | profile={args.profile}")
+    print(f"Video:    {args.width}x{args.height}, {args.length} frames ({args.length/args.fps:.2f}s @ {args.fps}fps), {args.steps} steps | profile={args.profile}")
     print("=" * 88 + "\n")
 
     prompt_pos = (
@@ -207,7 +233,11 @@ def main():
     with torch.inference_mode():
         (img_a,) = vae_dec.decode(vae, lat_a, tile_size=256, overlap=64, temporal_size=16, temporal_overlap=4)
     arr_a = _save_video_outputs(
-        img_a, "Test_outputs/hunyuan_comfyui_gguf.webp", "Test_outputs/hunyuan_comfyui_gguf_mid.png"
+        img_a,
+        f"Test_outputs/hunyuan_comfyui_gguf{sfx}.webp",
+        f"Test_outputs/hunyuan_comfyui_gguf{sfx}.mp4",
+        f"Test_outputs/hunyuan_comfyui_gguf{sfx}_mid.png",
+        fps=args.fps,
     )
     print(f"    Load: {load_a_s:.2f}s | Sample ({args.steps} steps): {samp_a_s:.2f}s ({samp_a_s/args.steps:.2f}s/it) | "
           f"Alloc: {peak_vram_a:.1f} MB | nvidia-smi Peak: {peak_nvml_a:.1f} MB\n", flush=True)
@@ -221,10 +251,11 @@ def main():
     print(f">>> [3/4] Run B: ACDM V3 Video Profile ({args.profile}, {args.width}x{args.height}x{args.length}, {args.steps} steps)...", flush=True)
     t_load_b = time.time()
     loader = DualStreamDiTLoader()
+    eff_slots = args.slots if args.slots >= 2 else (3 if args.profile == "video_balanced" else 2)
     (model_b,) = loader.load_offloaded_model(
         model_name=DIT_PATH,
         precision="bf16",
-        prefetch_slots=3 if args.profile == "video_balanced" else 2,
+        prefetch_slots=eff_slots,
         keep_phase1_resident=False,
         profile=args.profile,
     )
@@ -248,12 +279,16 @@ def main():
     with torch.inference_mode():
         (img_b,) = vae_dec.decode(vae, lat_b, tile_size=256, overlap=64, temporal_size=16, temporal_overlap=4)
     arr_b = _save_video_outputs(
-        img_b, "Test_outputs/hunyuan_acdm_v3.webp", "Test_outputs/hunyuan_acdm_v3_mid.png"
+        img_b,
+        f"Test_outputs/hunyuan_acdm_v3{sfx}.webp",
+        f"Test_outputs/hunyuan_acdm_v3{sfx}.mp4",
+        f"Test_outputs/hunyuan_acdm_v3{sfx}_mid.png",
+        fps=args.fps,
     )
     print(f"    Load: {load_b_s:.2f}s | Sample ({args.steps} steps): {samp_b_s:.2f}s ({samp_b_s/args.steps:.2f}s/it) | "
           f"Alloc: {peak_vram_b:.1f} MB | nvidia-smi Peak: {peak_nvml_b:.1f} MB\n", flush=True)
 
-    # Save side-by-side middle-frame comparison PNG
+    # Save side-by-side 3-frame strip (start / mid / end) comparing Stock vs ACDM V3
     fa = arr_a.astype(np.float32) / 255.0
     fb = arr_b.astype(np.float32) / 255.0
     mae = float(np.mean(np.abs(fa - fb)))
@@ -261,16 +296,16 @@ def main():
     psnr = 20.0 * np.log10(1.0 / max(np.sqrt(mse), 1e-8))
     cos_sim = float(np.dot(fa.flatten(), fb.flatten()) / (np.linalg.norm(fa.flatten()) * np.linalg.norm(fb.flatten()) + 1e-8))
 
-    p_a = Image.open("Test_outputs/hunyuan_comfyui_gguf_mid.png")
-    p_b = Image.open("Test_outputs/hunyuan_acdm_v3_mid.png")
-    w_i, h_i = p_a.size
-    canvas = Image.new("RGB", (w_i * 2 + 12, h_i + 40), (18, 18, 22))
-    canvas.paste(p_a, (0, 40))
-    canvas.paste(p_b, (w_i + 12, 40))
+    idxs = [0, arr_a.shape[0] // 2, arr_a.shape[0] - 1]
+    w_i, h_i = arr_a.shape[2], arr_a.shape[1]
+    canvas = Image.new("RGB", (w_i * 2 + 12, h_i * len(idxs) + 40), (18, 18, 22))
+    for r, f_idx in enumerate(idxs):
+        canvas.paste(Image.fromarray(arr_a[f_idx]), (0, 40 + r * h_i))
+        canvas.paste(Image.fromarray(arr_b[f_idx]), (w_i + 12, 40 + r * h_i))
     draw = ImageDraw.Draw(canvas)
     draw.text((12, 12), f"Stock ComfyUI-GGUF | {samp_a_s:.1f}s | {peak_nvml_a:.0f} MB Peak", fill=(235, 235, 240))
-    draw.text((w_i + 24, 12), f"ACDM V3 Video ({args.profile}) | {samp_b_s:.1f}s ({samp_a_s/samp_b_s:.2f}x) | {peak_nvml_b:.0f} MB | Cos {cos_sim*100:.1f}%", fill=(130, 230, 170))
-    canvas.save("Test_outputs/hunyuan_frame_comparison.png")
+    draw.text((w_i + 24, 12), f"ACDM V3 ({args.profile}, s={eff_slots}) | {samp_b_s:.1f}s ({samp_a_s/samp_b_s:.2f}x) | {peak_nvml_b:.0f} MB | Cos {cos_sim*100:.1f}%", fill=(130, 230, 170))
+    canvas.save(f"Test_outputs/hunyuan_frame_comparison{sfx}.png")
 
     print(">>> [4/4] End-to-End HunyuanVideo 13B Q4_K_S Comparison Summary:")
     print(f"    Stock ComfyUI-GGUF:         {samp_a_s:6.2f}s ({samp_a_s/args.steps:.2f}s/step) | Alloc: {peak_vram_a:7.1f} MB | nvidia-smi Peak: {peak_nvml_a:7.1f} MB")
